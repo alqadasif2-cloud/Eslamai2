@@ -1,0 +1,266 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/myassistant/remote
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.myassistant.remote'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.myassistant.remote'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <application android:label="مساعدي" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/myassistant/remote/MainActivity.java <<'EOF'
+          package com.myassistant.remote;
+
+          import android.app.*;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.os.*;
+          import android.speech.RecognizerIntent;
+          import android.view.View;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              EditText ip, pin, command;
+              CheckBox useBluetooth;
+              TextView output;
+              Button device;
+              SharedPreferences prefs;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("s", MODE_PRIVATE);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 60, 40, 40);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  ip = field(root, "IP الكمبيوتر (للواي فاي)", prefs.getString("ip", ""));
+                  pin = field(root, "الرمز السري", prefs.getString("pin", ""));
+                  useBluetooth = new CheckBox(this);
+                  useBluetooth.setText("استخدام البلوتوث");
+                  useBluetooth.setChecked(prefs.getBoolean("bt", false));
+                  root.addView(useBluetooth);
+                  device = button(root, "اختيار الكمبيوتر (بلوتوث)", v -> chooseDevice());
+                  command = field(root, "اكتب أمرك", "");
+                  button(root, "الاتصال بالكمبيوتر", v -> connect());
+                  button(root, "إرسال", v -> send(command.getText().toString()));
+                  button(root, "🎤 تحدث", v -> speak());
+                  output = new TextView(this);
+                  output.setTextSize(16);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(output);
+                  root.addView(scroll);
+                  setContentView(root);
+                  if (!pin.getText().toString().isEmpty()) connect();
+              }
+
+              EditText field(LinearLayout root, String hint, String value) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  root.addView(e);
+                  return e;
+              }
+
+              Button button(LinearLayout root, String label, View.OnClickListener action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(action);
+                  root.addView(b);
+                  return b;
+              }
+
+              boolean bluetoothAllowed() {
+                  if (Build.VERSION.SDK_INT >= 31
+                          && checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != 0) {
+                      requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, 1);
+                      return false;
+                  }
+                  return true;
+              }
+
+              void chooseDevice() {
+                  BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                  if (adapter == null || !bluetoothAllowed()) return;
+                  List<BluetoothDevice> list = new ArrayList<>(adapter.getBondedDevices());
+                  String[] names = new String[list.size()];
+                  for (int i = 0; i < names.length; i++) names[i] = list.get(i).getName();
+                  new AlertDialog.Builder(this).setItems(names, (d, i) -> {
+                      prefs.edit().putString("mac", list.get(i).getAddress()).apply();
+                      device.setText(names[i]);
+                  }).show();
+              }
+
+              void speak() {
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA");
+                  try {
+                      startActivityForResult(i, 2);
+                  } catch (ActivityNotFoundException e) {
+                      output.setText("ثبّت تطبيق Google لدعم الصوت");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != 2 || result != RESULT_OK || data == null) return;
+                  ArrayList<String> words =
+                          data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                  if (words == null || words.isEmpty()) return;
+                  command.setText(words.get(0));
+                  send(words.get(0));
+              }
+
+              void connect() {
+                  String code = pin.getText().toString().trim();
+                  String saved = ip.getText().toString().trim();
+                  boolean bt = useBluetooth.isChecked();
+                  if (bt && !bluetoothAllowed()) return;
+                  prefs.edit().putString("pin", code).putBoolean("bt", bt).apply();
+                  output.setText("جار الاتصال بالكمبيوتر…");
+                  new Thread(() -> {
+                      String host = saved;
+                      String reply = exchange(host, code, "__ping__", bt);
+                      if (!bt && !reply.equals("OK")) {
+                          String found = discover();
+                          if (found != null) {
+                              host = found;
+                              reply = exchange(host, code, "__ping__", false);
+                          }
+                      }
+                      String result = reply, address = host;
+                      runOnUiThread(() -> {
+                          if (result.equals("OK")) {
+                              ip.setText(address);
+                              prefs.edit().putString("ip", address).apply();
+                              output.setText("✔ متصل بالكمبيوتر");
+                              speak();
+                          } else {
+                              output.setText(result);
+                          }
+                      });
+                  }).start();
+              }
+
+              String discover() {
+                  try (DatagramSocket s = new DatagramSocket()) {
+                      s.setBroadcast(true);
+                      s.setSoTimeout(3000);
+                      byte[] ask = "AI-ASSISTANT?".getBytes("UTF-8");
+                      s.send(new DatagramPacket(ask, ask.length,
+                              InetAddress.getByName("255.255.255.255"), 5051));
+                      DatagramPacket answer = new DatagramPacket(new byte[64], 64);
+                      s.receive(answer);
+                      return answer.getAddress().getHostAddress();
+                  } catch (IOException e) {
+                      return null;
+                  }
+              }
+
+              String exchange(String host, String code, String text, boolean bt) {
+                  try {
+                      JSONObject json = new JSONObject().put("pin", code).put("text", text);
+                      byte[] bytes = (json.toString() + "\n").getBytes("UTF-8");
+                      if (bt) {
+                          BluetoothDevice pc = BluetoothAdapter.getDefaultAdapter()
+                                  .getRemoteDevice(prefs.getString("mac", ""));
+                          try (BluetoothSocket s = (BluetoothSocket) BluetoothDevice.class
+                                  .getMethod("createRfcommSocket", int.class).invoke(pc, 4)) {
+                              s.connect();
+                              s.getOutputStream().write(bytes);
+                              return read(s.getInputStream());
+                          }
+                      }
+                      try (Socket s = new Socket()) {
+                          s.connect(new InetSocketAddress(host, 5050), 4000);
+                          s.setSoTimeout(70000);
+                          s.getOutputStream().write(bytes);
+                          return read(s.getInputStream());
+                      }
+                  } catch (Exception e) {
+                      return "✖ تعذر الاتصال: " + e.getMessage();
+                  }
+              }
+
+              void send(String text) {
+                  if (text.trim().isEmpty()) return;
+                  String host = ip.getText().toString().trim();
+                  String code = pin.getText().toString().trim();
+                  boolean bt = useBluetooth.isChecked();
+                  if (bt && !bluetoothAllowed()) return;
+                  output.setText("أنت: " + text + "\nجار الإرسال…");
+                  new Thread(() -> {
+                      String shown = "أنت: " + text + "\n" + exchange(host, code, text, bt);
+                      runOnUiThread(() -> output.setText(shown));
+                  }).start();
+              }
+
+              String read(InputStream in) throws IOException {
+                  ByteArrayOutputStream all = new ByteArrayOutputStream();
+                  byte[] buffer = new byte[1024];
+                  try {
+                      int n;
+                      while ((n = in.read(buffer)) > 0) all.write(buffer, 0, n);
+                  } catch (IOException e) {
+                      if (all.size() == 0) throw e;
+                  }
+                  return all.toString("UTF-8");
+              }
+          }
+          EOF
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyAssistant-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
