@@ -1,5 +1,7 @@
+import base64
 import ctypes
 import datetime
+import io
 import json
 import mimetypes
 import os
@@ -17,6 +19,23 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, scrolledtext
 import requests
 
+# مكتبات اختيارية للتحكم المرئي بالماوس والتقاط الشاشة (مع بديل ctypes تلقائي)
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = True
+    pyautogui.PAUSE = 0.04
+    HAS_PYAUTOGUI = True
+except Exception:
+    pyautogui = None
+    HAS_PYAUTOGUI = False
+
+try:
+    from PIL import ImageGrab
+    HAS_PIL = True
+except Exception:
+    ImageGrab = None
+    HAS_PIL = False
+
 BASE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 CFG = os.path.join(BASE, "config.json")
 CMDS = os.path.join(BASE, "commands.json")
@@ -25,27 +44,57 @@ SHARED_DIR = os.path.join(os.path.expanduser("~"), "AssistantShared", "Received"
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB safety limit
 CHUNK_SIZE = 65536
 API = "https://api.unorouter.com/v1"
+MODEL_CACHE_TTL = 1800  # 30 دقيقة كاش للنماذج لسرعة استجابة فورية
 
 # ضع مفتاحك في متغير البيئة UNOROUTER_API_KEY أو داخل config.json تحت المفتاح "api_key"
 ENV_KEYS = [k for k in [os.environ.get("UNOROUTER_API_KEY", "").strip()] if k]
 
-PROMPT = """أنت مساعد يتحكم بويندوز 10. رد بكائن JSON فقط دون أي نص آخر:
-{"action":"open|url|search|cmd|script|custom|move|copy|rename|mkdir|delete|write_file|undo|chat","value":"...","dest":"...","content":"...","reply":"رد قصير بالعربية"}
-- open: اسم برنامج أو مسار.
-- url: رابط.
-- search: نص البحث.
-- move: نقل ملف أو مجلد (value: المسار الأصلي، dest: المسار الهدف أو المجلد).
-- copy: نسخ ملف أو مجلد (value: المسار الأصلي، dest: المسار الهدف).
-- rename: إعادة تسمية (value: المسار الأصلي، dest: الاسم أو المسار الجديد).
-- mkdir: إنشاء مجلد (value: مسار المجلد).
-- delete: حذف آمن قابل للاسترجاع (value: مسار الملف أو المجلد).
-- write_file: إنشاء أو تعديل ملف نصي (value: المسار، content: المحتوى الجديد).
-- undo: إلغاء آخر أمر وإرجاع كل شيء كما كان.
-- cmd: أمر CMD (فارغ لفتح النافذة فقط).
-- script: المسار الكامل لسكربت بايثون من القائمة.
-- custom: اسم أمر محفوظ من القائمة.
-- chat: إجابة عادية داخل reply.
+# جلسة HTTP دائمة لتقليل زمن الاتصال في كل طلب
+HTTP = requests.Session()
+_models_cache = {"text": [], "vision": [], "ts": 0.0, "key": ""}
+
+PROMPT = """أنت مساعد يتحكم بويندوز 10 مرئياً أمام المستخدم (تحريك الماوس، التظليل، النسخ، التركيز على النوافذ، والنظر إلى الشاشة).
+مهم: لا تستخدم CMD إطلاقاً للأوامر المتعلقة بالنوافذ المفتوحة أو تحديد/نسخ النصوص أو الضغط على أزرار الشاشة. استخدم إجراءات GUI المرئية أدناه!
+رد بكائن JSON فقط دون أي نص آخر:
+{
+  "action": "open|url|search|cmd|script|custom|move|copy|rename|mkdir|delete|write_file|undo|focus_window|copy_line|copy_all|gui_steps|look_screen|chat",
+  "value": "...",
+  "dest": "...",
+  "line": 1,
+  "content": "...",
+  "steps": [],
+  "reply": "رد قصير بالعربية"
+}
+- copy_line: التركيز على نافذة (value مثل notepad أو المفكرة)، تحريك الماوس للسطر (line رقم السطر، أو -1 للأخير)، تظليله مرئياً، ونسخه.
+- copy_all: التركيز على نافذة وتظليل كل النص ونسخه.
+- focus_window: إحضار نافذة مفتوحة للأمام (value: اسم أو جزء من العنوان).
+- look_screen: التقاط صورة حية للشاشة والنظر إليها لتنفيذ طلب يعتمد على ما هو معروض على الشاشة (value: سؤال أو طلب المستخدم).
+- gui_steps: خطوات مرئية متتابعة في steps:
+  {"op":"move","x":500,"y":300} (إحداثيات مطبّعة 0..1000)
+  {"op":"click","x":500,"y":300,"button":"left|right|double"}
+  {"op":"drag","x":200,"y":300,"x2":700,"y2":300}
+  {"op":"hotkey","keys":["ctrl","c"]}
+  {"op":"type","text":"..."}
+  {"op":"scroll","amount":-3}
+  {"op":"wait","sec":0.3}
+- move / copy / rename / mkdir / delete / write_file / undo: عمليات ملفات قابلة للتراجع.
+- cmd: فقط لأوامر سطر الأوامر الفعلية عند الضرورة القصوى.
 الأوامر المحفوظة: """
+
+VISION_PROMPT = """أنت مساعد يرى صورة شاشة ويندوز 10 حقيقية أمامه.
+الإحداثيات يجب أن تكون مطبّعة من 0 إلى 1000 (x=0 يسار، x=1000 يمين، y=0 أعلى، y=1000 أسفل).
+إذا طلب المستخدم النقر أو التظليل أو النسخ أو تحريك الماوس نحو عنصر تراه في الصورة، أرجع JSON يحتوي steps دقيقة:
+{
+  "action": "gui_steps|chat",
+  "steps": [
+    {"op":"move","x":...,"y":...},
+    {"op":"click","x":...,"y":...,"button":"left"},
+    {"op":"drag","x":...,"y":...,"x2":...,"y2":...},
+    {"op":"hotkey","keys":["ctrl","c"]}
+  ],
+  "reply": "وصف قصير لما تراه وما ستفعله بالعربية"
+}
+رد بكائن JSON فقط دون أي نص آخر."""
 
 
 def load(path, default):
@@ -79,6 +128,7 @@ DEFAULTS = {
 
 config = load(CFG, {})
 config.setdefault("model", "")
+config.setdefault("vision_model", "")
 commands = load(CMDS, {})
 for k, v in DEFAULTS.items():
     commands.setdefault(k, v)
@@ -95,13 +145,451 @@ failed = {"count": 0}
 undo_stack = []
 
 # ============================================================
+# التحكم المرئي بالماوس والكيبورد والنوافذ + رؤية الشاشة
+# ============================================================
+
+WINDOW_ALIASES = {
+    "المفكرة": ("notepad", "مفكرة", "المفكرة"),
+    "المفكره": ("notepad", "مفكرة", "المفكرة"),
+    "مفكرة": ("notepad", "مفكرة", "المفكرة"),
+    "مفكره": ("notepad", "مفكرة", "المفكرة"),
+    "نوت باد": ("notepad", "مفكرة"),
+    "notepad": ("notepad", "مفكرة"),
+    "المتصفح": ("chrome", "edge", "firefox", "brave", "opera"),
+    "متصفح": ("chrome", "edge", "firefox", "brave", "opera"),
+    "كروم": ("chrome",),
+    "ايدج": ("edge",),
+    "ملفات": ("explorer", "file explorer", "مستكشف"),
+    "المستندات": ("documents", "المستندات", "explorer"),
+    "في اس كود": ("visual studio code", "vscode", "code"),
+    "كود": ("visual studio code", "code"),
+    "وورد": ("word", "winword", "wordpad"),
+    "رسام": ("paint", "mspaint"),
+}
+
+ARABIC_ORDINALS = {
+    "اول": 1, "الأول": 1, "الاول": 1, "1": 1,
+    "ثاني": 2, "الثاني": 2, "2": 2,
+    "ثالث": 3, "الثالث": 3, "3": 3,
+    "رابع": 4, "الرابع": 4, "4": 4,
+    "خامس": 5, "الخامس": 5, "5": 5,
+    "سادس": 6, "السادس": 6, "6": 6,
+    "سابع": 7, "السابع": 7, "7": 7,
+    "ثامن": 8, "الثامن": 8, "8": 8,
+    "تاسع": 9, "التاسع": 9, "9": 9,
+    "عاشر": 10, "العاشر": 10, "10": 10,
+    "اخير": -1, "الأخير": -1, "الاخير": -1,
+}
+
+# أكواد المفاتيح الاحتياطية لـ ctypes إذا لم يُثبّت pyautogui
+VK_MAP = {
+    "ctrl": 0x11, "control": 0x11,
+    "shift": 0x10,
+    "alt": 0x12,
+    "home": 0x24,
+    "end": 0x23,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "enter": 0x0D, "return": 0x0D,
+    "esc": 0x1B, "escape": 0x1B,
+    "tab": 0x09,
+    "space": 0x20,
+    "backspace": 0x08,
+    "delete": 0x2E, "del": 0x2E,
+    "f4": 0x73,
+    "a": 0x41, "c": 0x43, "v": 0x56, "x": 0x58, "z": 0x5A, "s": 0x53,
+}
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+def screen_size():
+    if HAS_PYAUTOGUI:
+        s = pyautogui.size()
+        return int(s.width), int(s.height)
+    if os.name == "nt":
+        u = ctypes.windll.user32
+        return int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+    return 1920, 1080
+
+
+def norm_to_px(x, y):
+    """يحوّل إحداثيات 0..1000 المطبّعة إلى بكسلات الشاشة الفعلية"""
+    w, h = screen_size()
+    fx = float(x)
+    fy = float(y)
+    if 0 <= fx <= 1000 and 0 <= fy <= 1000:
+        return int(round(fx * w / 1000.0)), int(round(fy * h / 1000.0))
+    return int(round(fx)), int(round(fy))
+
+
+def move_mouse_smooth(x, y, duration=0.45):
+    """يحرّك مؤشر الماوس الفعلي بنعومة أمام عين المستخدم"""
+    tx, ty = int(x), int(y)
+    if HAS_PYAUTOGUI:
+        pyautogui.moveTo(tx, ty, duration=duration, tween=pyautogui.easeOutQuad)
+        return
+    if os.name != "nt":
+        return
+    u = ctypes.windll.user32
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    pt = POINT()
+    u.GetCursorPos(ctypes.byref(pt))
+    sx, sy = pt.x, pt.y
+    steps = max(12, int(duration * 60))
+    for i in range(1, steps + 1):
+        t = i / steps
+        # easeOutQuad
+        e = 1 - (1 - t) * (1 - t)
+        u.SetCursorPos(int(sx + (tx - sx) * e), int(sy + (ty - sy) * e))
+        time.sleep(duration / steps)
+
+
+def click_mouse_at(x, y, button_name="left", duration=0.35):
+    move_mouse_smooth(x, y, duration=duration)
+    if HAS_PYAUTOGUI:
+        if button_name == "double":
+            pyautogui.doubleClick(x, y)
+        elif button_name == "right":
+            pyautogui.rightClick(x, y)
+        else:
+            pyautogui.click(x, y)
+        return
+    if os.name != "nt":
+        return
+    u = ctypes.windll.user32
+    if button_name == "right":
+        u.mouse_event(0x0008, 0, 0, 0, 0)
+        time.sleep(0.03)
+        u.mouse_event(0x0010, 0, 0, 0, 0)
+    elif button_name == "double":
+        for _ in range(2):
+            u.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.02)
+            u.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(0.06)
+    else:
+        u.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.03)
+        u.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def drag_mouse_smooth(x1, y1, x2, y2, duration=0.55):
+    move_mouse_smooth(x1, y1, duration=0.3)
+    if HAS_PYAUTOGUI:
+        pyautogui.mouseDown(button="left")
+        pyautogui.moveTo(int(x2), int(y2), duration=duration, tween=pyautogui.easeOutQuad)
+        pyautogui.mouseUp(button="left")
+        return
+    if os.name != "nt":
+        return
+    u = ctypes.windll.user32
+    u.mouse_event(0x0002, 0, 0, 0, 0)
+    time.sleep(0.05)
+    move_mouse_smooth(x2, y2, duration=duration)
+    time.sleep(0.05)
+    u.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def send_hotkey(*keys):
+    if not keys:
+        return
+    clean = [str(k).strip().lower() for k in keys if str(k).strip()]
+    if HAS_PYAUTOGUI:
+        pyautogui.hotkey(*clean)
+        return
+    if os.name != "nt":
+        return
+    u = ctypes.windll.user32
+    codes = [VK_MAP.get(k) for k in clean]
+    if any(c is None for c in codes):
+        return
+    for c in codes:
+        u.keybd_event(c, 0, 0, 0)
+        time.sleep(0.02)
+    for c in reversed(codes):
+        u.keybd_event(c, 0, 0x0002, 0)
+        time.sleep(0.02)
+
+
+def press_key(key, presses=1):
+    k = str(key).strip().lower()
+    for _ in range(max(1, int(presses))):
+        if HAS_PYAUTOGUI:
+            pyautogui.press(k)
+        elif os.name == "nt" and k in VK_MAP:
+            u = ctypes.windll.user32
+            code = VK_MAP[k]
+            u.keybd_event(code, 0, 0, 0)
+            time.sleep(0.02)
+            u.keybd_event(code, 0, 0x0002, 0)
+        time.sleep(0.03)
+
+
+def type_unicode_visible(text):
+    """يكتب النص العربي أو الإنجليزي بسرعة وبشكل مرئي في النافذة النشطة"""
+    try:
+        root.clipboard_clear()
+        root.clipboard_append(str(text))
+        root.update_idletasks()
+        time.sleep(0.05)
+        send_hotkey("ctrl", "v")
+    except Exception:
+        if HAS_PYAUTOGUI:
+            pyautogui.write(str(text), interval=0.02)
+
+
+def get_window_rect(hwnd):
+    r = RECT()
+    ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def find_window(query):
+    """يجد نافذة مفتوحة بالعربية أو الإنجليزية (مثل: المفكرة / notepad)"""
+    if os.name != "nt":
+        return None, None
+    q = str(query or "").strip().lower()
+    q_norm = re.sub("[أإآ]", "ا", q).replace("ة", "ه")
+    candidates = [q, q_norm]
+    for alias, targets in WINDOW_ALIASES.items():
+        alias_n = re.sub("[أإآ]", "ا", alias).replace("ة", "ه")
+        if alias_n in q_norm or q_norm in alias_n:
+            candidates.extend(targets)
+    all_wins = windows()
+    for hwnd, title in all_wins:
+        tl = title.lower()
+        # استبعد نافذة المساعد نفسه حتى لا يضلل نفسه
+        if "المساعد الذكي" in title or TITLE in title:
+            continue
+        if any(c and c in tl for c in candidates):
+            return hwnd, title
+    return None, None
+
+
+def focus_window_hwnd(hwnd):
+    if os.name != "nt" or not hwnd:
+        return False
+    u = ctypes.windll.user32
+    SW_RESTORE = 9
+    u.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
+    # حيلة آمنة لإجبار ويندوز على إظهار النافذة في المقدمة
+    u.keybd_event(0x12, 0, 0, 0)
+    u.SetForegroundWindow(ctypes.c_void_p(hwnd))
+    u.keybd_event(0x12, 0, 0x0002, 0)
+    time.sleep(0.22)
+    return True
+
+
+def read_pc_clipboard():
+    try:
+        return root.clipboard_get()
+    except Exception:
+        return ""
+
+
+def gui_copy_line(window_query="المفكرة", line_num=1):
+    """يحرّك الماوس فعلياً أمامك إلى النافذة، يظلل السطر المطلوب، وينسخه دون فتح CMD"""
+    def work():
+        hwnd, title = find_window(window_query)
+        if not hwnd:
+            root.after(0, fail, f"لم أجد نافذة مفتوحة باسم «{window_query}». افتحها أولاً ثم أعد الأمر.")
+            return
+        root.after(0, status, f"أتحرك نحو «{title}» وأظلل السطر…", YELLOW)
+        focus_window_hwnd(hwnd)
+        left, top, right, bottom = get_window_rect(hwnd)
+        # إحداثي بداية منطقة النص داخل المفكرة/المحررات (أعلى اليسار أسفل شريط القوائم)
+        tx = int(left + max(36, (right - left) * 0.14))
+        ty = int(top + min(150, max(95, (bottom - top) * 0.24)))
+
+        # تحريك الماوس مرئياً أمام المستخدم إلى منطقة النص ثم النقر
+        click_mouse_at(tx, ty, "left", duration=0.45)
+        time.sleep(0.1)
+
+        if line_num == -1:
+            send_hotkey("ctrl", "end")
+            time.sleep(0.08)
+            press_key("home")
+        else:
+            send_hotkey("ctrl", "home")
+            time.sleep(0.08)
+            if line_num > 1:
+                press_key("down", presses=line_num - 1)
+            press_key("home")
+
+        time.sleep(0.08)
+        # تظليل السطر بالكامل أمام عين المستخدم
+        send_hotkey("shift", "end")
+        time.sleep(0.25)  # توقف لحظي حتى ترى التظليل بوضوح على الشاشة
+        send_hotkey("ctrl", "c")
+        time.sleep(0.18)
+
+        def report():
+            copied = read_pc_clipboard()
+            if copied:
+                add_shared_item("clip", "pc", text=copied)
+                label = "السطر الأخير" if line_num == -1 else f"السطر رقم {line_num}"
+                ok(f"تم تظليل ونسخ {label} من «{title}»:\n{copied[:300]}")
+            else:
+                fail(f"تم الوصول إلى «{title}» لكن لم يُنسخ نص (ربما السطر فارغ).")
+
+        root.after(0, report)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def gui_copy_all(window_query="المفكرة"):
+    def work():
+        hwnd, title = find_window(window_query)
+        if not hwnd:
+            root.after(0, fail, f"لم أجد نافذة مفتوحة باسم «{window_query}».")
+            return
+        focus_window_hwnd(hwnd)
+        left, top, right, bottom = get_window_rect(hwnd)
+        cx, cy = int((left + right) / 2), int((top + bottom) / 2)
+        click_mouse_at(cx, cy, "left", duration=0.4)
+        time.sleep(0.08)
+        send_hotkey("ctrl", "a")
+        time.sleep(0.22)
+        send_hotkey("ctrl", "c")
+        time.sleep(0.18)
+
+        def report():
+            copied = read_pc_clipboard()
+            if copied:
+                add_shared_item("clip", "pc", text=copied)
+                ok(f"تم تظليل ونسخ كل النص من «{title}» ({len(copied)} حرف)")
+            else:
+                fail("لم يُنسخ نص.")
+
+        root.after(0, report)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def run_gui_steps(steps, reply=""):
+    """ينفذ سلسلة حركات ماوس/كيبورد مرئية أمام المستخدم دون فتح CMD"""
+    if reply:
+        log("المساعد: " + str(reply))
+
+    def work():
+        try:
+            for st in steps:
+                op = str(st.get("op", "")).lower()
+                if op == "move":
+                    px, py = norm_to_px(st.get("x", 500), st.get("y", 500))
+                    move_mouse_smooth(px, py, duration=float(st.get("duration", 0.4)))
+                elif op == "click":
+                    px, py = norm_to_px(st.get("x", 500), st.get("y", 500))
+                    click_mouse_at(px, py, str(st.get("button", "left")), duration=0.35)
+                elif op == "drag":
+                    x1, y1 = norm_to_px(st.get("x", 200), st.get("y", 300))
+                    x2, y2 = norm_to_px(st.get("x2", 700), st.get("y2", 300))
+                    drag_mouse_smooth(x1, y1, x2, y2, duration=float(st.get("duration", 0.55)))
+                elif op == "hotkey":
+                    keys = st.get("keys", [])
+                    if isinstance(keys, list):
+                        send_hotkey(*keys)
+                elif op == "press":
+                    press_key(st.get("key", ""), presses=int(st.get("presses", 1)))
+                elif op == "type":
+                    type_unicode_visible(st.get("text", ""))
+                elif op == "scroll":
+                    if HAS_PYAUTOGUI:
+                        pyautogui.scroll(int(st.get("amount", -3)) * 120)
+                elif op == "wait":
+                    time.sleep(min(3.0, max(0.05, float(st.get("sec", 0.25)))))
+                time.sleep(0.06)
+            root.after(0, ok, "تم تنفيذ الحركة المرئية على الشاشة")
+        except Exception as e:
+            root.after(0, fail, f"تعذر تنفيذ الحركة المرئية: {e}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def capture_screen_jpeg_b64(max_width=1280, quality=72):
+    """يلتقط صورة الشاشة الحالية ويضغطها لإرسال سريع لنموذج الرؤية"""
+    img = None
+    if HAS_PIL:
+        img = ImageGrab.grab()
+    elif HAS_PYAUTOGUI:
+        img = pyautogui.screenshot()
+    else:
+        raise RuntimeError("ثبّت pillow أو pyautogui لتفعيل النظر إلى الشاشة: pip install pillow pyautogui")
+    if img.width > max_width:
+        ratio = max_width / float(img.width)
+        img = img.resize((max_width, int(img.height * ratio)))
+    img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def parse_local_gui_command(text):
+    """مسار فوري (0ms بدون ذكاء اصطناعي أو CMD) لأوامر المفكرة والتظليل والنسخ والنوافذ"""
+    t = re.sub("[أإآ]", "ا", text.strip().lower()).replace("ة", "ه").replace("ى", "ي")
+    t = re.sub(r"^(?:ممكن|لو سمحت|من فضلك|يلا|ابغى|اريد|اريدك)\s+", "", t)
+
+    # 1. النظر إلى الشاشة
+    if re.search(r"(?:انظر|شاهد|شوف|طالع|اقرا|اوصف)\s+(?:الي\s+|علي\s+|في\s+)?(?:لل|ال)?شاشه", t) or re.search(r"ماذا\s+(?:يوجد|تري|ترى|في)\s+(?:علي|في)\s+(?:ال)?شاشه", t):
+        return ("look", text)
+
+    # 2. نسخ كل النص من نافذة مفتوحة
+    m_all = re.search(r"(?:انسخ|ظلل\s+وانسخ|حدد\s+وانسخ)\s+(?:كل|جميع)\s+(?:النص|الكلام|المكتوب|اللي)?\s*(?:في|من)?\s*(.+)", t)
+    if m_all:
+        win = m_all.group(1).replace("المفتوحه", "").replace("المفتوح", "").strip()
+        return ("copy_all", win or "المفكرة")
+
+    # 3. نسخ/تظليل سطر معين من نافذة مفتوحة (مثل: انسخ اول سطر من المفكره المفتوحه)
+    m_line = re.search(
+        r"(?:انسخ|ظلل|حدد)(?:\s+لي)?(?:\s+و\s*انسخ)?\s+(?:ال)?سطر\s+(\S+)\s+(?:من|في)\s+(.+)",
+        t,
+    )
+    if not m_line:
+        m_line = re.search(
+            r"(?:انسخ|ظلل|حدد)(?:\s+لي)?(?:\s+و\s*انسخ)?\s+(\S+)\s+سطر\s+(?:من|في)\s+(.+)",
+            t,
+        )
+    if m_line:
+        ord_word = m_line.group(1).strip()
+        win = m_line.group(2).replace("المفتوحه", "").replace("المفتوح", "").strip()
+        num = ARABIC_ORDINALS.get(ord_word)
+        if num is None:
+            digits = re.search(r"\d+", ord_word)
+            num = int(digits.group()) if digits else 1
+        return ("copy_line", win or "المفكرة", num)
+
+    # 4. إحضار نافذة للأمام
+    m_focus = re.match(r"^(?:ركز|انتقل|اعرض|اظهر)\s+(?:علي|على|الي|الى)?\s*(.+)$", t)
+    if m_focus:
+        win = m_focus.group(1).replace("المفتوحه", "").replace("المفتوح", "").strip()
+        hwnd, _ = find_window(win)
+        if hwnd:
+            return ("focus", hwnd, win)
+
+    return None
+
+
+# ============================================================
 # الحافظة المشتركة وتبادل الملفات والصور والفيديوهات
 # ============================================================
 
 shared_lock = threading.Lock()
 shared_items = []
 shared_seq = 0
-shared_paths = {}  # id -> absolute file path on disk
+shared_paths = {}
 shared_win = None
 shared_list_frame = None
 shared_canvas = None
@@ -150,8 +638,8 @@ def add_shared_item(kind, source, text="", name="", size=0, mime="", path=""):
         item_id = shared_seq
         entry = {
             "id": item_id,
-            "kind": kind,  # "clip" or "file"
-            "from": source,  # "phone" or "pc"
+            "kind": kind,
+            "from": source,
             "time": now_str(),
         }
         if kind == "clip":
@@ -205,9 +693,8 @@ def send_clip_from_pc(text=None):
 
 
 def paste_pc_clipboard_and_send():
-    try:
-        clip = root.clipboard_get()
-    except tk.TclError:
+    clip = read_pc_clipboard()
+    if not clip.strip():
         return fail("حافظة الكمبيوتر فارغة أو لا تحتوي نصاً")
     send_clip_from_pc(clip)
 
@@ -226,7 +713,7 @@ def attach_files_from_pc():
         size = os.path.getsize(p)
         mime = mimetypes.guess_type(p)[0] or "application/octet-stream"
         add_shared_item("file", "pc", name=name, size=size, mime=mime, path=p)
-    ok(f"تمت إتاحة {len(paths)} ملف للهاتف (يظهر الآن للتنزيل في التطبيق)")
+    ok(f"تمت إتاحة {len(paths)} ملف للهاتف")
 
 
 def kind_icon(mime, name):
@@ -340,15 +827,7 @@ def open_shared_window():
         anchor="e",
         font=("Segoe UI", 10),
     ).pack(fill="x", pady=(0, 4))
-    shared_text_box = tk.Text(
-        composer,
-        height=3,
-        bg=CARD,
-        fg=FG,
-        insertbackground=FG,
-        relief="flat",
-        font=("Segoe UI", 11),
-    )
+    shared_text_box = tk.Text(composer, height=3, bg=CARD, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 11))
     shared_text_box.pack(fill="x", pady=(0, 6))
     btn_row = tk.Frame(composer, bg=BG)
     btn_row.pack(fill="x")
@@ -361,10 +840,7 @@ def open_shared_window():
     shared_canvas = tk.Canvas(container, bg=BG, highlightthickness=0)
     scrollbar = tk.Scrollbar(container, orient="vertical", command=shared_canvas.yview)
     shared_list_frame = tk.Frame(shared_canvas, bg=BG)
-    shared_list_frame.bind(
-        "<Configure>",
-        lambda e: shared_canvas.configure(scrollregion=shared_canvas.bbox("all")),
-    )
+    shared_list_frame.bind("<Configure>", lambda e: shared_canvas.configure(scrollregion=shared_canvas.bbox("all")))
     shared_canvas.create_window((0, 0), window=shared_list_frame, anchor="nw", width=600)
     shared_canvas.configure(yscrollcommand=scrollbar.set)
     shared_canvas.pack(side="left", fill="both", expand=True)
@@ -431,12 +907,8 @@ def do_copy(src, dst):
     else:
         os.makedirs(dst_p if os.path.isdir(dst_p) else (os.path.dirname(dst_p) or "."), exist_ok=True)
         target = shutil.copy2(src_p, dst_p)
-    record_undo({
-        "type": "copy",
-        "created": os.path.abspath(target),
-        "desc": f"نسخ {os.path.basename(src_p)} → {target}",
-    })
-    ok(f"تم النسخ إلى: {target} (قل «الغي اخر امر» لحذف النسخة)")
+    record_undo({"type": "copy", "created": os.path.abspath(target), "desc": f"نسخ {os.path.basename(src_p)}"})
+    ok(f"تم النسخ إلى: {target}")
 
 
 def do_rename(src, new_name_or_path):
@@ -444,17 +916,9 @@ def do_rename(src, new_name_or_path):
     if not os.path.exists(src_p):
         return fail(f"الملف غير موجود: {src_p}")
     raw_dst = str(new_name_or_path or "").strip().strip('"')
-    if os.path.sep in raw_dst or "/" in raw_dst:
-        dst_p = expand_path(raw_dst)
-    else:
-        dst_p = os.path.join(os.path.dirname(src_p), raw_dst)
+    dst_p = expand_path(raw_dst) if (os.path.sep in raw_dst or "/" in raw_dst) else os.path.join(os.path.dirname(src_p), raw_dst)
     os.rename(src_p, dst_p)
-    record_undo({
-        "type": "rename",
-        "from_now": dst_p,
-        "back_to": src_p,
-        "desc": f"إعادة تسمية {os.path.basename(src_p)} → {os.path.basename(dst_p)}",
-    })
+    record_undo({"type": "rename", "from_now": dst_p, "back_to": src_p, "desc": f"إعادة تسمية {os.path.basename(src_p)}"})
     ok(f"تمت إعادة التسمية: {os.path.basename(src_p)} ← {os.path.basename(dst_p)}")
 
 
@@ -463,12 +927,8 @@ def do_mkdir(path):
     if os.path.exists(p):
         return ok(f"المجلد موجود بالفعل: {p}")
     os.makedirs(p, exist_ok=True)
-    record_undo({
-        "type": "mkdir",
-        "created": p,
-        "desc": f"إنشاء مجلد {p}",
-    })
-    ok(f"تم إنشاء المجلد: {p} (قل «الغي اخر امر» لحذفه)")
+    record_undo({"type": "mkdir", "created": p, "desc": f"إنشاء مجلد {p}"})
+    ok(f"تم إنشاء المجلد: {p}")
 
 
 def do_delete_safe(path):
@@ -478,33 +938,19 @@ def do_delete_safe(path):
     os.makedirs(UNDO_DIR, exist_ok=True)
     backup = os.path.join(UNDO_DIR, f"{int(time.time() * 1000)}_{os.path.basename(p)}")
     shutil.move(p, backup)
-    record_undo({
-        "type": "delete",
-        "backup": backup,
-        "original": p,
-        "desc": f"حذف آمن لـ {os.path.basename(p)}",
-    })
+    record_undo({"type": "delete", "backup": backup, "original": p, "desc": f"حذف آمن لـ {os.path.basename(p)}"})
     ok(f"تم حذف {os.path.basename(p)} بشكل آمن (قل «الغي اخر امر» لاسترجاعه)")
 
 
 def do_write_file(path, content):
     p = expand_path(path)
     existed = os.path.isfile(p)
-    old_bytes = None
-    if existed:
-        with open(p, "rb") as f:
-            old_bytes = f.read()
+    old_bytes = open(p, "rb").read() if existed else None
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     with open(p, "w", encoding="utf-8") as f:
         f.write(str(content or ""))
-    record_undo({
-        "type": "write_file",
-        "path": p,
-        "existed": existed,
-        "old_bytes": old_bytes,
-        "desc": f"تعديل/إنشاء ملف {os.path.basename(p)}",
-    })
-    ok(f"تم حفظ الملف: {p} (يمكن التراجع عن هذا التعديل)")
+    record_undo({"type": "write_file", "path": p, "existed": existed, "old_bytes": old_bytes, "desc": f"تعديل ملف {os.path.basename(p)}"})
+    ok(f"تم حفظ الملف: {p}")
 
 
 def undo_last():
@@ -520,7 +966,6 @@ def undo_last():
             os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
             shutil.move(src, dst)
             return ok(f"↩ تم التراجع وإرجاع الملف إلى مكانه الأصلي: {dst}")
-
         if kind == "copy":
             target = item["created"]
             if os.path.isdir(target):
@@ -528,15 +973,13 @@ def undo_last():
             elif os.path.exists(target):
                 os.remove(target)
             return ok(f"↩ تم التراجع وحذف النسخة: {target}")
-
         if kind == "mkdir":
             target = item["created"]
             if os.path.isdir(target):
                 if os.listdir(target):
-                    return fail(f"المجلد ليس فارغاً، لم أَحذفه حفاظاً على ملفاتك: {target}")
+                    return fail(f"المجلد ليس فارغاً، لم أحذفه حفاظاً على ملفاتك: {target}")
                 os.rmdir(target)
             return ok(f"↩ تم التراجع وحذف المجلد المنشأ: {target}")
-
         if kind == "delete":
             backup, original = item["backup"], item["original"]
             if not os.path.exists(backup):
@@ -544,7 +987,6 @@ def undo_last():
             os.makedirs(os.path.dirname(original) or ".", exist_ok=True)
             shutil.move(backup, original)
             return ok(f"↩ تم استرجاع الملف المحذوف إلى: {original}")
-
         if kind == "write_file":
             p = item["path"]
             if item["existed"]:
@@ -554,7 +996,6 @@ def undo_last():
             if os.path.exists(p):
                 os.remove(p)
             return ok(f"↩ تم حذف الملف الجديد: {p}")
-
         if kind == "open_proc":
             proc = item.get("proc")
             closed = False
@@ -567,31 +1008,25 @@ def undo_last():
                     closed = True
                 except Exception:
                     pass
-            if closed:
-                return ok(f"↩ تم التراجع وإغلاق: {item.get('desc', 'البرنامج')}")
-            return fail("لم أجد النافذة لإغلاقها تلقائياً")
-
+            return ok(f"↩ تم التراجع وإغلاق: {item.get('desc', 'البرنامج')}") if closed else fail("لم أجد النافذة لإغلاقها")
         if kind == "add_command":
-            name = item["name"]
-            if name in commands:
-                del commands[name]
+            if item["name"] in commands:
+                del commands[item["name"]]
                 save(CMDS, commands)
                 refresh()
-            return ok(f"↩ تم التراجع وحذف الأمر المضاف: {name}")
-
+            return ok(f"↩ تم التراجع وحذف الأمر: {item['name']}")
         if kind == "remove_command":
             commands[item["name"]] = item["cmd"]
             save(CMDS, commands)
             refresh()
             return ok(f"↩ تم التراجع واسترجاع الأمر: {item['name']}")
-
         return fail(f"لا يمكن التراجع تلقائياً عن: {item.get('desc', kind)}")
     except Exception as e:
         return fail(f"فشل التراجع: {e}")
 
 
 # ============================================================
-# وظائف ويندوز والذكاء الاصطناعي
+# وظائف ويندوز والذكاء الاصطناعي السريع مع الكاش والرؤية
 # ============================================================
 
 def windows():
@@ -624,7 +1059,7 @@ def type_cmd(command):
             creationflags=subprocess.CREATE_NEW_CONSOLE,
         )
         for _ in range(50):
-            time.sleep(0.1)
+            time.sleep(0.08)
             hwnd = cmd_window()
             if hwnd:
                 break
@@ -633,10 +1068,10 @@ def type_cmd(command):
     user32 = ctypes.windll.user32
     user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
     if command:
-        time.sleep(0.4)
+        time.sleep(0.3)
         for ch in command + "\r":
             user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0102, ord(ch), 0)
-            time.sleep(0.005)
+            time.sleep(0.004)
 
 
 def try_reversible_cmd(command):
@@ -688,10 +1123,7 @@ def scripts():
                 if not d.startswith(".")
                 and d not in ("venv", "env", "node_modules", "site-packages", "__pycache__", "VoiceAssistant")
             ]
-            found += [
-                os.path.join(path, f) for f in files
-                if f.lower().endswith(".py") and f != "assistant.py"
-            ]
+            found += [os.path.join(path, f) for f in files if f.lower().endswith(".py") and f != "assistant.py"]
 
     def changed(p):
         try:
@@ -727,25 +1159,39 @@ def script_request(wanted):
 
 
 def context():
+    w, h = screen_size()
     titles = [t for _, t in windows()][:15]
     return (
-        "\nأنت تنفذ الأوامر فعلياً عبر هذا البرنامج."
-        "\nللنقل/النسخ/إعادة التسمية/الإنشاء/الحذف استخدم actions الخاصة بها حتى يدعم البرنامج التراجع."
+        f"\nدقة الشاشة: {w}x{h} | الماوس المرئي متاح: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes'}"
+        "\nللنوافذ المفتوحة أو التظليل أو النسخ لا تفتح CMD أبداً، استخدم copy_line / copy_all / focus_window / gui_steps / look_screen."
         "\nالنوافذ المفتوحة: " + " | ".join(titles)
-        + "\nالسكربتات (الأحدث أولاً): " + " | ".join(scripts()[:30])
+        + "\nالسكربتات (الأحدث أولاً): " + " | ".join(scripts()[:20])
     )
 
 
-def free_models(headers):
-    r = requests.get(API + "/models", headers=headers, timeout=30)
+def get_cached_models(headers, key, vision=False):
+    """يخزن قائمة النماذج المجانية 30 دقيقة لتجنب بطء الطلب في كل أمر"""
+    now = time.time()
+    if _models_cache["key"] == key and (now - _models_cache["ts"]) < MODEL_CACHE_TTL and _models_cache["text"]:
+        return list(_models_cache["vision"] if vision else _models_cache["text"])
+
+    r = HTTP.get(API + "/models", headers=headers, timeout=12)
     r.raise_for_status()
     skip = ("embed", "image", "tts", "whisper", "video", "rerank", "guard", "audio")
-    ids = [
+    all_free = [
         m["id"] for m in r.json()["data"]
         if m["id"].endswith(":free") and not any(s in m["id"].lower() for s in skip)
     ]
-    good = ("deepseek", "qwen", "gpt", "gemini", "glm", "llama")
-    return sorted(ids, key=lambda i: not any(g in i.lower() for g in good))
+    good = ("gemini", "gpt", "qwen", "deepseek", "llama", "glm")
+    text_models = sorted(all_free, key=lambda i: not any(g in i.lower() for g in good))
+    vis_hints = ("vision", "-vl", "vl-", "gemini", "gpt-4o", "gpt-4.1", "pixtral")
+    vision_models = [m for m in text_models if any(h in m.lower() for h in vis_hints)] or text_models
+
+    _models_cache["text"] = text_models
+    _models_cache["vision"] = vision_models
+    _models_cache["ts"] = now
+    _models_cache["key"] = key
+    return list(vision_models if vision else text_models)
 
 
 def all_keys():
@@ -753,36 +1199,54 @@ def all_keys():
     return list(dict.fromkeys(k for k in own if k))
 
 
-def ask_ai(text):
+def ask_ai(text, image_b64=None):
     keys = all_keys()
     if not keys:
         raise RuntimeError("أضف api_key في config.json أو متغير البيئة UNOROUTER_API_KEY")
     if config.get("key_index", 0) < len(keys):
         keys.insert(0, keys.pop(config.get("key_index", 0)))
+
+    is_vision = bool(image_b64)
+    model_cfg_key = "vision_model" if is_vision else "model"
+    timeout_sec = 20 if is_vision else 12
     error = "لا توجد نماذج مجانية"
+
     for number, key in enumerate(keys, 1):
         headers = {"Authorization": "Bearer " + key}
         try:
-            models = free_models(headers)
+            models = get_cached_models(headers, key, vision=is_vision)
         except Exception as e:
             error = f"المفتاح {number}: {e}"
             continue
-        if config["model"] in models:
-            models.remove(config["model"])
-            models.insert(0, config["model"])
-        for model in models[:6]:
+        preferred = config.get(model_cfg_key, "")
+        if preferred in models:
+            models.remove(preferred)
+            models.insert(0, preferred)
+
+        if is_vision:
+            messages = [
+                {"role": "system", "content": VISION_PROMPT + "\n" + context()},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+                    ],
+                },
+            ]
+        else:
+            messages = [
+                {"role": "system", "content": PROMPT + "، ".join(commands) + context()},
+                {"role": "user", "content": text},
+            ]
+
+        for model in models[:4]:
             try:
-                r = requests.post(
+                r = HTTP.post(
                     API + "/chat/completions",
                     headers=headers,
-                    timeout=30,
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": PROMPT + "، ".join(commands) + context()},
-                            {"role": "user", "content": text},
-                        ],
-                    },
+                    timeout=timeout_sec,
+                    json={"model": model, "messages": messages},
                 )
                 if r.status_code in (401, 402, 403):
                     error = f"المفتاح {number} مرفوض ({r.status_code})"
@@ -790,13 +1254,27 @@ def ask_ai(text):
                 r.raise_for_status()
                 out = r.json()["choices"][0]["message"]["content"]
                 data = json.loads(re.search(r"\{.*\}", out, re.S).group())
-                config["model"] = model
+                config[model_cfg_key] = model
                 config["key_index"] = all_keys().index(key)
                 save(CFG, config)
                 return data
             except Exception as e:
                 error = f"{model}: {e}"
     raise RuntimeError(error)
+
+
+def look_at_screen_and_act(request_text):
+    status("ألتقط الشاشة وأنظر إليها…", YELLOW)
+
+    def work():
+        try:
+            b64 = capture_screen_jpeg_b64()
+            data = ask_ai(request_text, image_b64=b64)
+            root.after(0, execute, data)
+        except Exception as e:
+            root.after(0, fail, f"تعذر تحليل الشاشة: {e}")
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def norm(t):
@@ -840,17 +1318,12 @@ def shell(command, name=""):
         try:
             p = subprocess.Popen(command, shell=True, cwd=os.path.expanduser("~"))
             try:
-                code = p.wait(timeout=4)
+                code = p.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 code = 0
             after_hwnds = [h for h, _ in windows() if h not in before_hwnds]
             if code == 0:
-                record_undo({
-                    "type": "open_proc",
-                    "proc": p,
-                    "new_hwnds": after_hwnds,
-                    "desc": name,
-                })
+                record_undo({"type": "open_proc", "proc": p, "new_hwnds": after_hwnds, "desc": name})
                 root.after(0, ok, "أُرسل للتشغيل: " + name)
             else:
                 root.after(0, fail, f"{name} (رمز الخطأ {code})")
@@ -895,11 +1368,25 @@ def execute(data):
     value = str(data.get("value", "")).strip()
     dest = str(data.get("dest", "")).strip()
     content = data.get("content", "")
-    if data.get("reply"):
+    if data.get("reply") and action != "gui_steps":
         log("المساعد: " + str(data.get("reply")))
     try:
         if action == "undo":
             undo_last()
+        elif action == "copy_line":
+            gui_copy_line(value or "المفكرة", int(data.get("line", 1)))
+        elif action == "copy_all":
+            gui_copy_all(value or "المفكرة")
+        elif action == "focus_window":
+            hwnd, title = find_window(value)
+            if hwnd and focus_window_hwnd(hwnd):
+                ok(f"تم إظهار النافذة: {title}")
+            else:
+                fail(f"لم أجد نافذة مفتوحة باسم: {value}")
+        elif action == "gui_steps":
+            run_gui_steps(data.get("steps", []), data.get("reply", ""))
+        elif action == "look_screen":
+            look_at_screen_and_act(value or "اوصف ما يوجد على الشاشة")
         elif action == "move":
             do_move(value, dest)
         elif action == "copy":
@@ -931,7 +1418,7 @@ def execute(data):
             else:
                 before = {h for h, _ in windows()}
                 os.startfile(value)
-                time.sleep(0.8)
+                time.sleep(0.6)
                 after = [h for h, _ in windows() if h not in before]
                 record_undo({"type": "open_proc", "proc": None, "new_hwnds": after, "desc": value})
                 ok("فُتح: " + value)
@@ -950,8 +1437,23 @@ def handle(text, spoken=False):
     else:
         last_spoken_var.set("🎤 آخر ما قلته: " + text)
 
+    # 1. التراجع الفوري
     if is_undo_request(text):
         return undo_last()
+
+    # 2. مسار محلي فوري للماوس المرئي والنوافذ والتظليل والنسخ والنظر للشاشة (0ms!)
+    local_gui = parse_local_gui_command(text)
+    if local_gui:
+        kind = local_gui[0]
+        if kind == "copy_line":
+            return gui_copy_line(local_gui[1], local_gui[2])
+        if kind == "copy_all":
+            return gui_copy_all(local_gui[1])
+        if kind == "focus":
+            focus_window_hwnd(local_gui[1])
+            return ok(f"تم إظهار النافذة: {local_gui[2]}")
+        if kind == "look":
+            return look_at_screen_and_act(local_gui[1])
 
     wanted = norm(text)
     if wanted in ("افتح cmd", "افتح موجه اوامر"):
@@ -962,6 +1464,7 @@ def handle(text, spoken=False):
     if typed:
         return run_cmd(typed[1])
 
+    # 3. تنفيذ فوري للأوامر المحفوظة (مثل: افتح المتصفح)
     for name, command in commands.items():
         if norm(name) == wanted:
             return shell(command, name)
@@ -970,7 +1473,7 @@ def handle(text, spoken=False):
     if found:
         return execute({"action": "search", "value": found[1], "reply": "أبحث عن " + found[1]})
 
-    status("أسأل الذكاء الاصطناعي…", YELLOW)
+    status("أفكر بسرعة…", YELLOW)
 
     def work():
         try:
@@ -1060,7 +1563,7 @@ def record(stream, limit=None):
             frames = frames[-5:]
         if limit and count >= limit:
             break
-        if not limit and spoke and (silent > 7 or len(frames) > 150):
+        if not limit and spoke and (silent > 6 or len(frames) > 150):
             break
     return b"".join(frames), peak
 
@@ -1170,7 +1673,6 @@ def test_mic():
 # ============================================================
 
 def read_line_sock(conn, limit=65536):
-    """يقرأ سطر JSON بايت-بايت حتى \\n دون ابتلاع بايتات الملف الثنائي التي تليه"""
     data = bytearray()
     while len(data) < limit:
         ch = conn.recv(1)
@@ -1225,7 +1727,6 @@ def client(conn):
 
             req_type = msg.get("type")
 
-            # --- الحافظة المشتركة: الهاتف -> الكمبيوتر ---
             if req_type == "clip_set":
                 text = str(msg.get("text", "")).strip()
                 if not text:
@@ -1234,14 +1735,12 @@ def client(conn):
                 root.after(0, log, f"📋 وصل نص من الهاتف للحافظة ({len(text)} حرف)", "ok")
                 return send_json(conn, {"ok": True, "id": entry["id"]})
 
-            # --- الحافظة والملفات المشتركة: الهاتف يقرأ القائمة ---
             if req_type == "clip_get":
                 since_id = int(msg.get("since", 0))
                 with shared_lock:
                     items = [dict(i) for i in shared_items if i["id"] > since_id]
                 return send_json(conn, {"ok": True, "items": items})
 
-            # --- رفع ملف / صورة / فيديو: الهاتف -> الكمبيوتر ---
             if req_type == "file_upload":
                 name = str(msg.get("name", "file.bin"))
                 size = int(msg.get("size", 0))
@@ -1255,7 +1754,6 @@ def client(conn):
                 root.after(0, log, f"📎 استُلم ملف من الهاتف: {saved_name} ({format_size(size)})", "ok")
                 return send_json(conn, {"ok": True, "id": entry["id"], "name": saved_name})
 
-            # --- تنزيل ملف / صورة / فيديو: الكمبيوتر -> الهاتف ---
             if req_type == "file_download":
                 item_id = int(msg.get("id", 0))
                 with shared_lock:
@@ -1279,7 +1777,6 @@ def client(conn):
                         conn.sendall(chunk)
                 return
 
-            # --- الأوامر الصوتية والنصية ---
             if msg.get("text") == "__ping__":
                 conn.sendall(b"OK")
                 return
@@ -1292,7 +1789,7 @@ def client(conn):
                 handle(t, spoken=True),
             ))
             for _ in range(60):
-                time.sleep(0.4)
+                time.sleep(0.25)
                 if any(l.startswith(("✔", "✖", "المساعد")) for l in history[start:]):
                     break
             answer = "\n".join(history[start:]) or "وصل الأمر"
@@ -1337,7 +1834,7 @@ def start_servers():
             log(f"✖ {kind}: {e}", "bad")
     ips = socket.gethostbyname_ex(socket.gethostname())[2]
     log(f"IP الكمبيوتر: {' أو '.join(ips)} | الرمز السري: {config['pin']}")
-    log(f"مجلد الملفات المستلمة: {SHARED_DIR}")
+    log(f"التحكم المرئي بالماوس: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes (البديل المدمج)'} | رؤية الشاشة: {'مفعلة' if (HAS_PIL or HAS_PYAUTOGUI) else 'تحتاج pillow'}")
 
 
 # ============================================================
@@ -1363,14 +1860,15 @@ def button(parent, text, fn, color=CARD):
 
 root = tk.Tk()
 root.title("المساعد الذكي")
-root.geometry("880x620")
+root.geometry("900x630")
 root.configure(bg=BG)
 
 top = tk.Frame(root, bg=CARD, padx=14, pady=10)
 top.pack(fill="x")
 tk.Label(top, text="✦ المساعد الذكي", bg=CARD, fg=FG, font=("Segoe UI", 16, "bold")).pack(side="right")
 shared_btn = button(top, "📋 الحافظة والملفات (0)", open_shared_window, "#0284c7")
-shared_btn.pack(side="left", padx=(0, 12))
+shared_btn.pack(side="left", padx=(0, 8))
+button(top, "👁 انظر للشاشة", lambda: look_at_screen_and_act("اوصف ما يوجد على الشاشة"), "#4f46e5").pack(side="left", padx=(0, 12))
 state = tk.Label(top, text="● جاهز", bg=CARD, fg=GREEN, font=("Segoe UI", 11))
 state.pack(side="left")
 
@@ -1409,6 +1907,7 @@ panel.pack(side="right", fill="y")
 for label, fn, col in (
     ("▶ تشغيل", run_selected, CARD),
     ("↩ تراجع عن آخر أمر", undo_last, AMBER),
+    ("👁 انظر للشاشة", lambda: look_at_screen_and_act("اوصف ما يوجد على الشاشة"), "#4f46e5"),
     ("📋 الحافظة والملفات", open_shared_window, "#0284c7"),
     ("＋ إضافة أمر", add_command, CARD),
     ("🗑 حذف", remove_command, CARD),
@@ -1448,5 +1947,5 @@ for tag, color in (("you", "#93c5fd"), ("info", FG), ("ok", GREEN), ("bad", RED)
 
 refresh()
 start_servers()
-log("جرّب: افتح المتصفح، أو: الغي اخر امر، أو افتح زر «📋 الحافظة والملفات» لتبادل النصوص والصور والفيديوهات مع الهاتف.")
+log("جرّب الآن: «انسخ أول سطر من المفكرة المفتوحة» وسيتحرك الماوس أمامك ويظلله وينسخه فوراً دون CMD!")
 root.mainloop()

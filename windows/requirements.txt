@@ -1,0 +1,5 @@
+requests
+SpeechRecognition
+sounddevice
+pyautogui
+pillow
