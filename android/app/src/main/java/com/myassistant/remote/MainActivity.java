@@ -27,7 +27,7 @@ public class MainActivity extends Activity {
     EditText ip, pin, command, clipInput;
     CheckBox useBluetooth;
     TextView statusView, liveSpeechView, output, sharedStatusView;
-    Button device, micToggle, undoBtn, tabVoiceBtn, tabSharedBtn;
+    Button device, micToggle, undoBtn, tabVoiceBtn, tabSharedBtn, ttsToggleBtn, ttsGenderBtn;
     ScrollView scroll;
     LinearLayout voicePanel, sharedPanel, sharedListLayout;
     SharedPreferences prefs;
@@ -114,13 +114,27 @@ public class MainActivity extends Activity {
         voicePanel.setOrientation(LinearLayout.VERTICAL);
         voicePanel.setPadding(0, 12, 0, 0);
 
+        // Yemeni Voice Responder Controls (ON/OFF + Male/Female)
+        LinearLayout ttsRow = new LinearLayout(this);
+        ttsRow.setOrientation(LinearLayout.HORIZONTAL);
+        ttsToggleBtn = makeRowButton("🔊 الصوت: مفعّل", "#059669", v -> toggleTts());
+        ttsGenderBtn = makeRowButton("👨 ذكر (صالح)", "#2563eb", v -> toggleTtsGender());
+        ttsRow.addView(ttsToggleBtn);
+        ttsRow.addView(ttsGenderBtn);
+        voicePanel.addView(ttsRow);
+        refreshTtsButtons();
+
         liveSpeechView = new TextView(this);
         liveSpeechView.setText("🎤 آخر ما قلته: لا يوجد أمر صوتي بعد");
         liveSpeechView.setTextColor(Color.parseColor("#93c5fd"));
         liveSpeechView.setBackgroundColor(Color.parseColor("#1e293b"));
         liveSpeechView.setPadding(22, 16, 22, 16);
         liveSpeechView.setTextSize(13);
-        voicePanel.addView(liveSpeechView);
+        LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        liveLp.topMargin = 10;
+        voicePanel.addView(liveSpeechView, liveLp);
 
         ip = field(voicePanel, "IP الكمبيوتر (للواي فاي)", prefs.getString("ip", ""));
         pin = field(voicePanel, "الرمز السري", prefs.getString("pin", ""));
@@ -224,6 +238,46 @@ public class MainActivity extends Activity {
             liveSpeechView.setText("🎤 آخر ما قلته: " + last);
         }
         renderSharedItems();
+    }
+
+    private void refreshTtsButtons() {
+        boolean on = prefs.getBoolean("tts_enabled", true);
+        boolean fem = "female".equals(prefs.getString("tts_gender", "male"));
+        if (ttsToggleBtn != null) {
+            ttsToggleBtn.setText(on ? "🔊 الصوت: مفعّل" : "🔇 الصوت: متوقف");
+            ttsToggleBtn.setBackgroundColor(Color.parseColor(on ? "#059669" : "#475569"));
+        }
+        if (ttsGenderBtn != null) {
+            ttsGenderBtn.setText(fem ? "👩 أنثى (مريم)" : "👨 ذكر (صالح)");
+            ttsGenderBtn.setBackgroundColor(Color.parseColor(fem ? "#9333ea" : "#2563eb"));
+        }
+    }
+
+    private void speakViaService(String text) {
+        Intent i = new Intent(this, VoiceListenService.class);
+        i.setAction(VoiceListenService.ACTION_SPEAK);
+        i.putExtra(VoiceListenService.EXTRA_SPEAK_TEXT, text);
+        startService(i);
+    }
+
+    private void toggleTts() {
+        boolean next = !prefs.getBoolean("tts_enabled", true);
+        prefs.edit().putBoolean("tts_enabled", next).apply();
+        refreshTtsButtons();
+        if (next) {
+            speakViaService("تمام، شغلت لك المجيب الصوتي. أبشر بأي أمر.");
+        }
+    }
+
+    private void toggleTtsGender() {
+        String next = "female".equals(prefs.getString("tts_gender", "male")) ? "male" : "female";
+        prefs.edit().putString("tts_gender", next).apply();
+        refreshTtsButtons();
+        if (prefs.getBoolean("tts_enabled", true)) {
+            speakViaService("female".equals(next)
+                    ? "أهلاً بك، أنا مريم. دحين بأرد عليك بصوت يمني."
+                    : "حياك الله، أنا صالح. دحين بأرد عليك بصوت يمني.");
+        }
     }
 
     private Button makeTabButton(String label, boolean active, View.OnClickListener listener) {

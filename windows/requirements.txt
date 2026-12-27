@@ -3,3 +3,4 @@ SpeechRecognition
 sounddevice
 pyautogui
 pillow
+edge-tts

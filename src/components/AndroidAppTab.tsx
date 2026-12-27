@@ -28,12 +28,12 @@ interface SharedPreviewItem {
 }
 
 const FIXES = [
-  "تحكم مرئي حقيقي بالماوس والكيبورد (pyautogui مع بديل ctypes مدمج): عند قول «انسخ أول سطر من المفكرة المفتوحة» يركّز على النافذة، يحرك الماوس أمامك بنعومة، يظلل السطر باللون الأزرق، وينسخه دون فتح CMD — ويرسله لحافظة الهاتف أيضاً!",
-  "رؤية الشاشة (👁 انظر للشاشة): يلتقط لقطة شاشة مضغوطة JPEG ويرسلها لنموذج رؤية لتحليل ما يظهر على الشاشة وتنفيذ خطوات gui_steps (نقر/سحب/تظليل/اختصارات) بإحداثيات مطبّعة 0..1000.",
-  "سرعة استجابة أعلى بكثير: كاش للنماذج لمدة 30 دقيقة بدل طلب /models في كل أمر، جلسة HTTP Keep-Alive دائمة، ومهلة 12 ثانية مع مسار محلي فوري (0ms) للأوامر الشائعة والمفكرة والتظليل والتراجع.",
-  "تحديث windows/requirements.txt بإضافة pyautogui و pillow لدعم التحكم المرئي ورؤية الشاشة (ومع ذلك يعمل التحريك الأساسي بـ ctypes حتى قبل تثبيتهما).",
-  "حافظة مشتركة ثنائية الاتجاه وتبادل ملفات/صور/فيديوهات ببث خام 64KB chunks بين الهاتف والكمبيوتر.",
-  "الاحتفاظ بالمايك الدائم في الخلفية (VoiceListenService)، التنفيذ الفوري بلا Enter/موافق، شريط آخر ما قلته، ونظام التراجع عن آخر أمر (Undo).",
+  "مجيب صوتي يمني بمرحلتين (قبل التنفيذ: «تمام دحين بأفتح لك...»، وبعده: «خلاص فتحت لك...») مع زر تشغيل/إيقاف وتحكم صوتي («شغل الصوت» / «اطفي الصوت»).",
+  "اختيار صوت يمني ذكر أو أنثى: على الكمبيوتر عبر edge-tts بأصوات يمنية أصلية (ar-YE-SalehNeural لصالح / ar-YE-MaryamNeural لمريم) وتشغيل مدمج بـ winmm.dll دون pygame، وعلى الهاتف عبر TextToSpeech مع ضبط النبرة واللغة ar-YE.",
+  "فهم جميع اللهجات العربية: تعرّف صوتي بلهجة يمنية (ar-YE) مع بديل تلقائي (ar-SA)، وتوحيد مفردات اليمنية/الخليجية/المصرية/الشامية/العراقية/الفصحى (مثل: أشتي/ذلحين/فك/أبي/عايز/بدي/هسه/كنسل) مع توجيه الذكاء للرد باللهجة اليمنية.",
+  "حماية من الصدى (Echo Guard): يتوقف المايك الدائم تلقائياً أثناء كلام المجيب الصوتي ثم يعود للاستماع بعد انتهاء النطق فلا يسمع نفسه.",
+  "تحكم مرئي بالماوس والكيبورد ورؤية الشاشة (pyautogui/ctypes + pillow) + مسار محلي فوري (0ms) وكاش نماذج 30 دقيقة لسرعة استجابة عالية.",
+  "الحافظة المشتركة وتبادل الملفات/الصور/الفيديوهات بالاتجاهين + نظام التراجع عن آخر أمر (Undo) + مسار GitHub Actions الجاهز لبناء APK.",
 ];
 
 export function AndroidAppTab() {
@@ -41,7 +41,9 @@ export function AndroidAppTab() {
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   // Phone preview state matching upgraded MainActivity.java
-  const [phoneTab, setPhoneTab] = useState<"voice" | "shared">("shared");
+  const [phoneTab, setPhoneTab] = useState<"voice" | "shared">("voice");
+  const [previewTtsOn, setPreviewTtsOn] = useState(true);
+  const [previewGender, setPreviewGender] = useState<"male" | "female">("male");
   const [previewIp, setPreviewIp] = useState("192.168.1.10");
   const [previewPin, setPreviewPin] = useState("123456");
   const [previewBt, setPreviewBt] = useState(false);
@@ -236,6 +238,38 @@ export function AndroidAppTab() {
 
               {phoneTab === "voice" ? (
                 <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !previewTtsOn;
+                        setPreviewTtsOn(next);
+                        pushLog(next ? "🔊 تمام، شغّلت لك المجيب الصوتي." : "🔇 تم إيقاف المجيب الصوتي.");
+                      }}
+                      className={`cursor-pointer rounded px-2 py-1.5 text-[10px] font-bold text-white ${
+                        previewTtsOn ? "bg-[#059669]" : "bg-[#475569]"
+                      }`}
+                    >
+                      {previewTtsOn ? "🔊 الصوت: مفعّل" : "🔇 الصوت: متوقف"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = previewGender === "male" ? "female" : "male";
+                        setPreviewGender(next);
+                        pushLog(
+                          next === "female"
+                            ? "👩 أهلاً بك، أنا مريم. دحين بأرد عليك بصوت يمني."
+                            : "👨 حياك الله، أنا صالح. دحين بأرد عليك بصوت يمني."
+                        );
+                      }}
+                      className={`cursor-pointer rounded px-2 py-1.5 text-[10px] font-bold text-white ${
+                        previewGender === "female" ? "bg-[#9333ea]" : "bg-[#2563eb]"
+                      }`}
+                    >
+                      {previewGender === "female" ? "👩 أنثى (مريم)" : "👨 ذكر (صالح)"}
+                    </button>
+                  </div>
                   <div className="rounded bg-[#1e293b] px-2.5 py-1.5 text-[10.5px] font-medium text-[#93c5fd]">
                     🎤 آخر ما قلته: {previewSpoken}
                   </div>

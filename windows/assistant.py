@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import ctypes
 import datetime
@@ -11,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -36,6 +38,14 @@ except Exception:
     ImageGrab = None
     HAS_PIL = False
 
+# مكتبة الأصوات العصبية اليمنية (ar-YE-SalehNeural ذكر / ar-YE-MaryamNeural أنثى)
+try:
+    import edge_tts
+    HAS_EDGE_TTS = True
+except Exception:
+    edge_tts = None
+    HAS_EDGE_TTS = False
+
 BASE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 CFG = os.path.join(BASE, "config.json")
 CMDS = os.path.join(BASE, "commands.json")
@@ -46,6 +56,21 @@ CHUNK_SIZE = 65536
 API = "https://api.unorouter.com/v1"
 MODEL_CACHE_TTL = 1800  # 30 دقيقة كاش للنماذج لسرعة استجابة فورية
 
+# أصوات يمنية أصلية من Microsoft Edge Neural TTS
+YEMENI_VOICES = {
+    "male": "ar-YE-SalehNeural",    # صالح (صوت يمني رجالي)
+    "female": "ar-YE-MaryamNeural", # مريم (صوت يمني نسائي)
+}
+
+# لهجات التعرف على الكلام
+DIALECTS = {
+    "يمني (ar-YE)": "ar-YE",
+    "خليجي/سعودي (ar-SA)": "ar-SA",
+    "مصري (ar-EG)": "ar-EG",
+    "شامي (ar-JO)": "ar-JO",
+    "فصحى / عام (ar)": "ar",
+}
+
 # ضع مفتاحك في متغير البيئة UNOROUTER_API_KEY أو داخل config.json تحت المفتاح "api_key"
 ENV_KEYS = [k for k in [os.environ.get("UNOROUTER_API_KEY", "").strip()] if k]
 
@@ -53,8 +78,11 @@ ENV_KEYS = [k for k in [os.environ.get("UNOROUTER_API_KEY", "").strip()] if k]
 HTTP = requests.Session()
 _models_cache = {"text": [], "vision": [], "ts": 0.0, "key": ""}
 
-PROMPT = """أنت مساعد يتحكم بويندوز 10 مرئياً أمام المستخدم (تحريك الماوس، التظليل، النسخ، التركيز على النوافذ، والنظر إلى الشاشة).
-مهم: لا تستخدم CMD إطلاقاً للأوامر المتعلقة بالنوافذ المفتوحة أو تحديد/نسخ النصوص أو الضغط على أزرار الشاشة. استخدم إجراءات GUI المرئية أدناه!
+PROMPT = """أنت مساعد ذكي يمني يتحكم بويندوز 10 مرئياً أمام المستخدم (تحريك الماوس، التظليل، النسخ، التركيز على النوافذ، والنظر إلى الشاشة).
+مهم جداً:
+1. افهم جميع اللهجات العربية بطلاقة (اليمنية مثل: أشتي/ذلحين/دحين/فك/بطل/كنسل، الخليجية مثل: أبي/أبغى/الحين، المصرية مثل: عايز/دلوقتي/شغل، الشامية مثل: بدي/هلق/افتحلي، العراقية مثل: أريد/هسه، المغاربية والفصحى).
+2. اجعل قيمة "reply" دائماً قصيرة وطبيعية وبلهجة يمنية بيضاء لطيفة ومفهومة (مثل: "تمام دحين بأفتح لك المتصفح"، "أبشر خلصت نقلت الملف"، "خلاص رجّعت كل شي زي ما كان").
+3. لا تستخدم CMD إطلاقاً للأوامر المتعلقة بالنوافذ المفتوحة أو تحديد/نسخ النصوص أو الضغط على أزرار الشاشة. استخدم إجراءات GUI المرئية أدناه!
 رد بكائن JSON فقط دون أي نص آخر:
 {
   "action": "open|url|search|cmd|script|custom|move|copy|rename|mkdir|delete|write_file|undo|focus_window|copy_line|copy_all|gui_steps|look_screen|chat",
@@ -63,7 +91,7 @@ PROMPT = """أنت مساعد يتحكم بويندوز 10 مرئياً أمام
   "line": 1,
   "content": "...",
   "steps": [],
-  "reply": "رد قصير بالعربية"
+  "reply": "رد قصير باللهجة اليمنية"
 }
 - copy_line: التركيز على نافذة (value مثل notepad أو المفكرة)، تحريك الماوس للسطر (line رقم السطر، أو -1 للأخير)، تظليله مرئياً، ونسخه.
 - copy_all: التركيز على نافذة وتظليل كل النص ونسخه.
@@ -81,9 +109,9 @@ PROMPT = """أنت مساعد يتحكم بويندوز 10 مرئياً أمام
 - cmd: فقط لأوامر سطر الأوامر الفعلية عند الضرورة القصوى.
 الأوامر المحفوظة: """
 
-VISION_PROMPT = """أنت مساعد يرى صورة شاشة ويندوز 10 حقيقية أمامه.
+VISION_PROMPT = """أنت مساعد يمني يرى صورة شاشة ويندوز 10 حقيقية أمامه.
 الإحداثيات يجب أن تكون مطبّعة من 0 إلى 1000 (x=0 يسار، x=1000 يمين، y=0 أعلى، y=1000 أسفل).
-إذا طلب المستخدم النقر أو التظليل أو النسخ أو تحريك الماوس نحو عنصر تراه في الصورة، أرجع JSON يحتوي steps دقيقة:
+إذا طلب المستخدم النقر أو التظليل أو النسخ أو تحريك الماوس نحو عنصر تراه في الصورة، أرجع JSON يحتوي steps دقيقة مع رد قصير باللهجة اليمنية اللطيفة:
 {
   "action": "gui_steps|chat",
   "steps": [
@@ -92,7 +120,7 @@ VISION_PROMPT = """أنت مساعد يرى صورة شاشة ويندوز 10 ح
     {"op":"drag","x":...,"y":...,"x2":...,"y2":...},
     {"op":"hotkey","keys":["ctrl","c"]}
   ],
-  "reply": "وصف قصير لما تراه وما ستفعله بالعربية"
+  "reply": "وصف قصير باللهجة اليمنية لما تراه وما ستفعله"
 }
 رد بكائن JSON فقط دون أي نص آخر."""
 
@@ -129,6 +157,9 @@ DEFAULTS = {
 config = load(CFG, {})
 config.setdefault("model", "")
 config.setdefault("vision_model", "")
+config.setdefault("tts_enabled", True)
+config.setdefault("tts_gender", "male")   # "male" (صالح) or "female" (مريم)
+config.setdefault("stt_dialect", "ar-YE") # الافتراضي: يمني
 commands = load(CMDS, {})
 for k, v in DEFAULTS.items():
     commands.setdefault(k, v)
@@ -143,6 +174,180 @@ listener = None
 history = []
 failed = {"count": 0}
 undo_stack = []
+
+# حالة المجيب الصوتي اليمني (لمنع تداخل المايك مع صوت السماعة)
+tts_lock = threading.Lock()
+tts_speaking = False
+tts_btn = None
+gender_btn = None
+
+
+def clean_speech_text(text):
+    """ينظف الرموز والمسارات الطويلة قبل قراءتها صوتياً"""
+    t = str(text or "")
+    t = re.sub(r"[✔✖↩🎤📱💻📋📎🖼🎬🎵📄👁⚡●▮]+", " ", t)
+    t = re.sub(r"https?://\S+", "الرابط", t)
+    t = re.sub(r"[A-Za-z]:\\[^\s]+", "الملف", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:220]
+
+
+def _play_mp3_windows(path):
+    """يشغّل ملف MP3 على ويندوز باستخدام winmm.dll المدمجة دون أي مكتبة إضافية"""
+    winmm = ctypes.windll.winmm
+    alias = f"eslamai_{int(time.time() * 1000)}"
+    winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
+    winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+    winmm.mciSendStringW(f"close {alias}", None, 0, None)
+
+
+def _speak_sapi_fallback(text, gender):
+    """بديل فوري عبر Windows SAPI إذا انقطع الإنترنت أو لم يُثبّت edge-tts"""
+    if os.name != "nt":
+        return
+    hint = "Female" if gender == "female" else "Male"
+    safe = text.replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        f"$s.SelectVoiceByHints('{hint}'); "
+        f"$s.Speak('{safe}')"
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=20,
+    )
+
+
+def speak_async(text, force=False):
+    """ينطق الرد باللهجة اليمنية (ذكر: صالح ar-YE-SalehNeural / أنثى: مريم ar-YE-MaryamNeural)"""
+    if not force and not config.get("tts_enabled", True):
+        return
+    msg = clean_speech_text(text)
+    if not msg:
+        return
+
+    def work():
+        global tts_speaking
+        with tts_lock:
+            tts_speaking = True
+            gender = config.get("tts_gender", "male")
+            voice = YEMENI_VOICES.get(gender, YEMENI_VOICES["male"])
+            tmp_mp3 = None
+            try:
+                if HAS_EDGE_TTS and os.name == "nt":
+                    fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3", prefix="ye_tts_")
+                    os.close(fd)
+                    async def _synth():
+                        comm = edge_tts.Communicate(msg, voice=voice, rate="+4%")
+                        await comm.save(tmp_mp3)
+                    asyncio.run(_synth())
+                    _play_mp3_windows(tmp_mp3)
+                else:
+                    _speak_sapi_fallback(msg, gender)
+            except Exception:
+                try:
+                    _speak_sapi_fallback(msg, gender)
+                except Exception:
+                    pass
+            finally:
+                if tmp_mp3 and os.path.exists(tmp_mp3):
+                    try:
+                        os.remove(tmp_mp3)
+                    except OSError:
+                        pass
+                # مهلة صغيرة حتى لا يلتقط المايك صدى آخر كلمة
+                time.sleep(0.3)
+                tts_speaking = False
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def toggle_tts():
+    config["tts_enabled"] = not config.get("tts_enabled", True)
+    save(CFG, config)
+    refresh_voice_controls()
+    if config["tts_enabled"]:
+        log("🔊 تم تشغيل المجيب الصوتي اليمني", "ok")
+        speak_async("تمام، شغّلت لك المجيب الصوتي. أبشر بأي أمر.", force=True)
+    else:
+        log("🔇 تم إيقاف المجيب الصوتي", "info")
+
+
+def toggle_tts_gender():
+    new_g = "female" if config.get("tts_gender", "male") == "male" else "male"
+    config["tts_gender"] = new_g
+    save(CFG, config)
+    refresh_voice_controls()
+    if new_g == "female":
+        log("👩 تم اختيار الصوت اليمني الأنثوي (مريم)", "ok")
+        speak_async("أهلاً بك، أنا مريم. دحين بأرد عليك بصوت يمني.", force=True)
+    else:
+        log("👨 تم اختيار الصوت اليمني الذكوري (صالح)", "ok")
+        speak_async("حياك الله، أنا صالح. دحين بأرد عليك بصوت يمني.", force=True)
+
+
+def set_stt_dialect(label):
+    code = DIALECTS.get(label, "ar-YE")
+    config["stt_dialect"] = code
+    save(CFG, config)
+    log(f"🗣 تم ضبط لهجة الاستماع على: {label}", "info")
+
+
+def refresh_voice_controls():
+    if tts_btn is not None:
+        on = config.get("tts_enabled", True)
+        tts_btn.config(
+            text="🔊 الصوت: مفعّل" if on else "🔇 الصوت: متوقف",
+            bg="#059669" if on else "#475569",
+        )
+    if gender_btn is not None:
+        fem = config.get("tts_gender", "male") == "female"
+        gender_btn.config(
+            text="👩 أنثى (مريم)" if fem else "👨 ذكر (صالح)",
+            bg="#9333ea" if fem else "#2563eb",
+        )
+
+
+def yemeni_start(kind, target=""):
+    """رد صوتي أولي قبل بدء التنفيذ"""
+    if kind == "open":
+        return f"تمام، دحين بأفتح لك {target}"
+    if kind == "copy_line":
+        return f"حاضر، دحين بأحرك الماوس لـ {target} وأظلل السطر وأنسخه"
+    if kind == "copy_all":
+        return f"أبشر، دحين بأظلل كل النص في {target} وأنسخه لك"
+    if kind == "undo":
+        return "تمام، دحين بألغي آخر أمر وأرجّع كل شي زي ما كان"
+    if kind == "look":
+        return "حاضر، دحين بأطالع الشاشة وأشوف إيش فيها"
+    if kind == "search":
+        return f"تمام، دحين بأبحث لك عن {target}"
+    return f"أبشر، دحين بأنفذ لك {target}" if target else "تمام، دحين بأنفذ طلبك"
+
+
+def yemeni_done_from_msg(msg):
+    """يحول رسالة النجاح إلى رد صوتي يمني مختصر وطبيعي"""
+    t = str(msg or "")
+    if "تم التراجع" in t or "استرجاع" in t:
+        return "خلاص، رجّعت لك كل شي زي ما كان."
+    if "أُرسل للتشغيل:" in t or "فُتح:" in t or "فُتح المتصفح" in t:
+        name = t.split(":", 1)[1].strip() if ":" in t else "البرنامج"
+        return f"خلاص، فتحت لك {name}."
+    if "تم تظليل ونسخ" in t:
+        return "تم، ظللت ونسخت لك الكلام وحطيته في الحافظة."
+    if "تم النقل" in t:
+        return "خلاص، نقلت لك الملف للمكان الجديد."
+    if "تم النسخ" in t:
+        return "تم، نسخت لك الملف."
+    if "تم حذف" in t:
+        return "خلاص، حذفت الملف بشكل آمن وتقدر ترجّعه بأي وقت."
+    if "تم إظهار النافذة" in t:
+        return "تمام، جبت لك النافذة قدّامك."
+    return clean_speech_text(t)
 
 # ============================================================
 # التحكم المرئي بالماوس والكيبورد والنوافذ + رؤية الشاشة
@@ -1278,10 +1483,24 @@ def look_at_screen_and_act(request_text):
 
 
 def norm(t):
+    """يوحّد جميع اللهجات العربية (اليمنية، الخليجية، المصرية، الشامية، العراقية، المغاربية، والفصحى)"""
     t = re.sub("[أإآ]", "ا", t.strip().lower()).replace("ة", "ه").replace("ى", "ي")
-    t = re.sub(r"^(?:ممكن|لو سمحت|من فضلك|يلا|ابغى|اريد|اريدك)\s+", "", t)
-    t = re.sub(r"قم ب(تشغيل|فتح)|\b(?:شغل|تفتح|افتحلي)\b", "افتح", t)
-    words = [w for w in t.split() if w not in ("لي", "من", "فضلك", "بسرعه", "فورا")]
+    # إزالة عبارات الاستئذان والتلطف بجميع اللهجات
+    t = re.sub(
+        r"^(?:ممكن|لو سمحت|من فضلك|بالله|لا هنت|تكفى|يا خوي|يا رجال|يا طيب|يلا|ابغى|ابي|اشتي|بدي|عايز|عاوز|اريد|اريدك|دحين|ذلحين|الحين|هالحين|دلوقتي|هسه|هلق|توا)\s+",
+        "",
+        t,
+    )
+    # توحيد أفعال الفتح والتشغيل
+    t = re.sub(r"قم ب(تشغيل|فتح)|\b(?:شغل|شغلي|تفتح|افتحلي|فك|فكلي|بطل|بطللي)\b", "افتح", t)
+    # توحيد أفعال الإلغاء والتراجع
+    t = re.sub(r"\b(?:كنسل|الغيلي|رجعلي|تراجعلي)\b", "الغي", t)
+    # توحيد كلمات الحشو الزمنية
+    filler = {
+        "لي", "من", "فضلك", "بسرعه", "فورا", "دحين", "ذلحين", "الحين",
+        "هالحين", "دلوقتي", "هسه", "هلق", "توا", "لو", "سمحت", "بالله",
+    }
+    words = [w for w in t.split() if w not in filler]
     return " ".join(w[2:] if w.startswith("ال") else w for w in words)
 
 
@@ -1300,11 +1519,13 @@ def status(text, color):
 def ok(msg):
     log("✔ " + msg, "ok")
     status("تم التنفيذ", GREEN)
+    speak_async(yemeni_done_from_msg(msg))
 
 
 def fail(msg):
     log("✖ " + msg, "bad")
     status("فشل", RED)
+    speak_async("معليش، ما قدرت أنفذ الطلب. " + clean_speech_text(msg))
 
 
 def shell(command, name=""):
@@ -1437,8 +1658,30 @@ def handle(text, spoken=False):
     else:
         last_spoken_var.set("🎤 آخر ما قلته: " + text)
 
+    # 0. أوامر التحكم بالصوت نفسه (شغّل/أطفئ المجيب الصوتي أو اختر ذكر/أنثى)
+    t_norm = norm(text)
+    if re.search(r"(?:اطفي|وقف|اغلق|اسكت|اكتم)\s+(?:الصوت|المجيب|المتكلم)", t_norm):
+        if config.get("tts_enabled", True):
+            toggle_tts()
+        return
+    if re.search(r"(?:افتح|شغل|فعل)\s+(?:الصوت|المجيب|المتكلم)", t_norm):
+        if not config.get("tts_enabled", True):
+            toggle_tts()
+        else:
+            speak_async("المجيب الصوتي شغّال بالفعل، أبشر.")
+        return
+    if re.search(r"(?:صوت|خلي الصوت|غير الصوت)\s+(?:انثى|بنت|حرمه|مريم)", t_norm):
+        if config.get("tts_gender") != "female":
+            toggle_tts_gender()
+        return
+    if re.search(r"(?:صوت|خلي الصوت|غير الصوت)\s+(?:ذكر|رجل|رجال|صالح)", t_norm):
+        if config.get("tts_gender") != "male":
+            toggle_tts_gender()
+        return
+
     # 1. التراجع الفوري
     if is_undo_request(text):
+        speak_async(yemeni_start("undo"))
         return undo_last()
 
     # 2. مسار محلي فوري للماوس المرئي والنوافذ والتظليل والنسخ والنظر للشاشة (0ms!)
@@ -1446,38 +1689,52 @@ def handle(text, spoken=False):
     if local_gui:
         kind = local_gui[0]
         if kind == "copy_line":
+            speak_async(yemeni_start("copy_line", local_gui[1]))
             return gui_copy_line(local_gui[1], local_gui[2])
         if kind == "copy_all":
+            speak_async(yemeni_start("copy_all", local_gui[1]))
             return gui_copy_all(local_gui[1])
         if kind == "focus":
             focus_window_hwnd(local_gui[1])
             return ok(f"تم إظهار النافذة: {local_gui[2]}")
         if kind == "look":
+            speak_async(yemeni_start("look"))
             return look_at_screen_and_act(local_gui[1])
 
     wanted = norm(text)
     if wanted in ("افتح cmd", "افتح موجه اوامر"):
+        speak_async(yemeni_start("open", "موجه الأوامر"))
         return run_cmd("")
     if script_request(wanted):
+        speak_async(yemeni_start("open", "السكربت"))
         return
     typed = re.match(r"\s*(?:اكتب|نفذ)\s+(.+)", text)
     if typed:
+        speak_async("تمام، دحين بأنفذ الأمر في موجه الأوامر.")
         return run_cmd(typed[1])
 
-    # 3. تنفيذ فوري للأوامر المحفوظة (مثل: افتح المتصفح)
+    # 3. تنفيذ فوري للأوامر المحفوظة (مثل: افتح المتصفح) مع رد صوتي يمني قبل وبعد
     for name, command in commands.items():
         if norm(name) == wanted:
+            speak_async(yemeni_start("open", name.replace("افتح ", "")))
             return shell(command, name)
 
     found = re.match(r"\s*ابحث\s+(?:لي\s+)?(?:عن\s+)?(.+)", text)
     if found:
-        return execute({"action": "search", "value": found[1], "reply": "أبحث عن " + found[1]})
+        speak_async(yemeni_start("search", found[1]))
+        return execute({"action": "search", "value": found[1], "reply": "تمام، دحين بأبحث لك عن " + found[1]})
 
     status("أفكر بسرعة…", YELLOW)
 
     def work():
         try:
-            root.after(0, execute, ask_ai(text))
+            data = ask_ai(text)
+            reply = str(data.get("reply", "")).strip()
+            if reply and data.get("action") != "chat":
+                speak_async(reply)
+            elif reply:
+                speak_async(reply)
+            root.after(0, execute, data)
         except Exception as e:
             root.after(0, fail, f"تعذر الاتصال بالذكاء الاصطناعي: {e}")
 
@@ -1593,20 +1850,32 @@ def listen_loop():
     recognizer = sr.Recognizer()
     while listening:
         try:
+            # تجاهل المايك مؤقتاً أثناء حديث المجيب الصوتي حتى لا يسمع نفسه
+            if tts_speaking:
+                time.sleep(0.15)
+                continue
             with open_mic() as stream:
                 data, _ = record(stream)
-            if not listening:
-                break
-            root.after(0, status, "جار فهم الأمر الصوتي…", YELLOW)
-            try:
-                text = recognizer.recognize_google(sr.AudioData(data, 16000, 2), language="ar-SA")
-                if text and text.strip():
-                    root.after(0, heard, text.strip())
-            except sr.UnknownValueError:
+            if not listening or tts_speaking:
                 continue
-            except sr.RequestError as e:
-                root.after(0, log, f"⚠ مشكلة مؤقتة بالإنترنت، أواصل الاستماع: {e}", "bad")
-                time.sleep(1)
+            root.after(0, status, "جار فهم الأمر الصوتي…", YELLOW)
+            audio = sr.AudioData(data, 16000, 2)
+            primary_lang = config.get("stt_dialect", "ar-YE")
+            text = None
+            try:
+                text = recognizer.recognize_google(audio, language=primary_lang)
+            except sr.UnknownValueError:
+                # محاولة ثانية تلقائية بلهجة عربية بديلة لفهم أوسع
+                fallback_lang = "ar-SA" if primary_lang != "ar-SA" else "ar-EG"
+                try:
+                    text = recognizer.recognize_google(audio, language=fallback_lang)
+                except sr.UnknownValueError:
+                    continue
+            if text and text.strip():
+                root.after(0, heard, text.strip())
+        except sr.RequestError as e:
+            root.after(0, log, f"⚠ مشكلة مؤقتة بالإنترنت، أواصل الاستماع: {e}", "bad")
+            time.sleep(1)
         except Exception as e:
             root.after(0, log, f"⚠ تعثر المايك مؤقتاً، أعيد المحاولة: {e}", "bad")
             time.sleep(1.2)
@@ -1860,17 +2129,33 @@ def button(parent, text, fn, color=CARD):
 
 root = tk.Tk()
 root.title("المساعد الذكي")
-root.geometry("900x630")
+root.geometry("940x650")
 root.configure(bg=BG)
 
 top = tk.Frame(root, bg=CARD, padx=14, pady=10)
 top.pack(fill="x")
 tk.Label(top, text="✦ المساعد الذكي", bg=CARD, fg=FG, font=("Segoe UI", 16, "bold")).pack(side="right")
 shared_btn = button(top, "📋 الحافظة والملفات (0)", open_shared_window, "#0284c7")
-shared_btn.pack(side="left", padx=(0, 8))
-button(top, "👁 انظر للشاشة", lambda: look_at_screen_and_act("اوصف ما يوجد على الشاشة"), "#4f46e5").pack(side="left", padx=(0, 12))
+shared_btn.pack(side="left", padx=(0, 6))
+button(top, "👁 انظر للشاشة", lambda: look_at_screen_and_act("اوصف ما يوجد على الشاشة"), "#4f46e5").pack(side="left", padx=(0, 10))
 state = tk.Label(top, text="● جاهز", bg=CARD, fg=GREEN, font=("Segoe UI", 11))
 state.pack(side="left")
+
+# شريط المجيب الصوتي اليمني واختيار الذكر/الأنثى واللهجة
+voice_bar = tk.Frame(root, bg="#131e33", padx=12, pady=6)
+voice_bar.pack(fill="x")
+tts_btn = button(voice_bar, "🔊 الصوت: مفعّل", toggle_tts, "#059669")
+tts_btn.pack(side="right", padx=(6, 0))
+gender_btn = button(voice_bar, "👨 ذكر (صالح)", toggle_tts_gender, "#2563eb")
+gender_btn.pack(side="right", padx=(6, 0))
+tk.Label(voice_bar, text="لهجة الاستماع:", bg="#131e33", fg="#cbd5e1", font=("Segoe UI", 10)).pack(side="left", padx=(6, 4))
+current_label = next((k for k, v in DIALECTS.items() if v == config.get("stt_dialect", "ar-YE")), "يمني (ar-YE)")
+dialect_var = tk.StringVar(value=current_label)
+dialect_menu = tk.OptionMenu(voice_bar, dialect_var, *DIALECTS.keys(), command=set_stt_dialect)
+dialect_menu.config(bg=CARD, fg=FG, relief="flat", highlightthickness=0, font=("Segoe UI", 9, "bold"))
+dialect_menu["menu"].config(bg=CARD, fg=FG)
+dialect_menu.pack(side="left")
+refresh_voice_controls()
 
 last_spoken_var = tk.StringVar(value="🎤 آخر ما قلته: —")
 spoken_bar = tk.Label(

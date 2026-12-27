@@ -17,13 +17,20 @@ import android.os.PowerManager;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 public class VoiceListenService extends Service {
     public static final String ACTION_START = "com.myassistant.remote.START_MIC";
     public static final String ACTION_STOP = "com.myassistant.remote.STOP_MIC";
+    public static final String ACTION_SPEAK = "com.myassistant.remote.SPEAK";
     public static final String ACTION_UI_EVENT = "com.myassistant.remote.UI_EVENT";
 
     public static final String EXTRA_RUNNING = "running";
@@ -31,17 +38,22 @@ public class VoiceListenService extends Service {
     public static final String EXTRA_FINAL = "final_text";
     public static final String EXTRA_STATUS = "status";
     public static final String EXTRA_LOG_LINE = "log_line";
+    public static final String EXTRA_SPEAK_TEXT = "speak_text";
 
     private static final String CHANNEL_ID = "assistant_mic_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final int MAX_LOG = 80;
+    private static final Pattern EMOJI_STRIP = Pattern.compile("[✔✖↩🎤📱💻📋📎🖼🎬🎵📄👁⚡●▮⚠]+");
 
     private static volatile boolean running = false;
+    private static volatile boolean ttsSpeaking = false;
     private static volatile String lastSpoken = "";
     private static final LinkedList<String> sharedLogs = new LinkedList<>();
 
     private Handler mainHandler;
     private SpeechRecognizer recognizer;
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
     private SharedPreferences prefs;
     private PowerManager.WakeLock wakeLock;
     private boolean restartScheduled = false;
@@ -71,6 +83,111 @@ public class VoiceListenService extends Service {
         mainHandler = new Handler(Looper.getMainLooper());
         prefs = getSharedPreferences("s", MODE_PRIVATE);
         createChannel();
+        initTts();
+    }
+
+    private void initTts() {
+        tts = new TextToSpeech(this, status -> {
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true;
+                applyVoicePreferences();
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String utteranceId) {
+                        ttsSpeaking = true;
+                        mainHandler.post(() -> pauseRecognizerForSpeech());
+                    }
+
+                    @Override
+                    public void onDone(String utteranceId) {
+                        ttsSpeaking = false;
+                        if (running) {
+                            mainHandler.postDelayed(() -> startListeningNow(), 350);
+                        }
+                    }
+
+                    @Override
+                    public void onError(String utteranceId) {
+                        ttsSpeaking = false;
+                        if (running) {
+                            mainHandler.postDelayed(() -> startListeningNow(), 350);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyVoicePreferences() {
+        if (!ttsReady || tts == null) return;
+        String gender = prefs.getString("tts_gender", "male");
+        boolean wantFemale = "female".equals(gender);
+
+        // Try Yemeni Arabic first, then general Arabic
+        Locale ye = new Locale("ar", "YE");
+        int res = tts.setLanguage(ye);
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts.setLanguage(new Locale("ar"));
+        }
+
+        // Choose matching male/female Arabic voice when available on device
+        try {
+            Set<Voice> voices = tts.getVoices();
+            if (voices != null) {
+                Voice best = null;
+                for (Voice v : voices) {
+                    Locale loc = v.getLocale();
+                    if (loc == null || !"ar".equalsIgnoreCase(loc.getLanguage())) continue;
+                    String name = v.getName().toLowerCase(Locale.US);
+                    boolean looksFemale = name.contains("female") || name.contains("maryam")
+                            || name.contains("fatima") || name.contains("laila") || name.contains("-f")
+                            || name.contains("_f") || name.contains("ard") || name.contains("ar-ye-x-");
+                    boolean looksMale = name.contains("male") || name.contains("saleh")
+                            || name.contains("omar") || name.contains("-m") || name.contains("_m");
+                    if (wantFemale && looksFemale) {
+                        best = v;
+                        break;
+                    }
+                    if (!wantFemale && looksMale) {
+                        best = v;
+                        break;
+                    }
+                    if (best == null && "YE".equalsIgnoreCase(loc.getCountry())) {
+                        best = v;
+                    }
+                }
+                if (best != null) {
+                    tts.setVoice(best);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        // Pitch adjustment guarantees clear male vs female distinction even on single-voice devices
+        tts.setPitch(wantFemale ? 1.18f : 0.84f);
+        tts.setSpeechRate(1.02f);
+    }
+
+    private void speakYemeni(String raw) {
+        if (!prefs.getBoolean("tts_enabled", true) || !ttsReady || tts == null) return;
+        String clean = EMOJI_STRIP.matcher(raw == null ? "" : raw).replaceAll(" ").replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty()) return;
+        if (clean.length() > 180) clean = clean.substring(0, 180);
+
+        applyVoicePreferences();
+        ttsSpeaking = true;
+        pauseRecognizerForSpeech();
+        Bundle params = new Bundle();
+        tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "ye_" + System.currentTimeMillis());
+    }
+
+    private void pauseRecognizerForSpeech() {
+        if (recognizer != null) {
+            try {
+                recognizer.cancel();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
@@ -80,6 +197,12 @@ public class VoiceListenService extends Service {
         if (ACTION_STOP.equals(action)) {
             stopEverything("تم إيقاف المايك يدوياً");
             return START_NOT_STICKY;
+        }
+
+        if (ACTION_SPEAK.equals(action)) {
+            String txt = intent != null ? intent.getStringExtra(EXTRA_SPEAK_TEXT) : null;
+            if (txt != null) speakYemeni(txt);
+            return running ? START_STICKY : START_NOT_STICKY;
         }
 
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
@@ -108,6 +231,15 @@ public class VoiceListenService extends Service {
     public void onDestroy() {
         releaseRecognizer();
         releaseWakeLock();
+        if (tts != null) {
+            try {
+                tts.stop();
+                tts.shutdown();
+            } catch (Exception ignored) {
+            }
+            tts = null;
+            ttsReady = false;
+        }
         super.onDestroy();
     }
 
@@ -129,7 +261,6 @@ public class VoiceListenService extends Service {
                 wakeLock.acquire();
             }
         } catch (Exception ignored) {
-            // Wake lock is optional best-effort
         }
     }
 
@@ -198,7 +329,7 @@ public class VoiceListenService extends Service {
         recognizer.setRecognitionListener(new RecognitionListener() {
             @Override
             public void onReadyForSpeech(Bundle params) {
-                if (running) emitStatus("● أستمع الآن… تكلم مباشرة");
+                if (running && !ttsSpeaking) emitStatus("● أستمع الآن… تكلم مباشرة بأي لهجة عربية");
             }
 
             @Override
@@ -214,12 +345,12 @@ public class VoiceListenService extends Service {
 
             @Override
             public void onEndOfSpeech() {
-                if (running) emitStatus("● جار تحليل الأمر…");
+                if (running) emitStatus("● جار فهم الأمر…");
             }
 
             @Override
             public void onError(int error) {
-                if (!running) return;
+                if (!running || ttsSpeaking) return;
                 if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                         || error == SpeechRecognizer.ERROR_CLIENT
                         || error == SpeechRecognizer.ERROR_AUDIO) {
@@ -228,7 +359,6 @@ public class VoiceListenService extends Service {
                 } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                     stopEverything("✖ لا يوجد إذن لاستخدام الميكروفون");
                 } else {
-                    // ERROR_NO_MATCH, ERROR_SPEECH_TIMEOUT, network blips: keep listening continuously
                     scheduleRestart(250);
                 }
             }
@@ -247,7 +377,7 @@ public class VoiceListenService extends Service {
                         sendCommandImmediately(spoken);
                     }
                 }
-                scheduleRestart(200);
+                if (!ttsSpeaking) scheduleRestart(250);
             }
 
             @Override
@@ -270,18 +400,19 @@ public class VoiceListenService extends Service {
 
     private void startListeningNow() {
         restartScheduled = false;
-        if (!running) return;
+        if (!running || ttsSpeaking) return;
         try {
             ensureRecognizer();
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA");
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-SA");
+            // Yemeni Arabic recognition (also handles Gulf/Egyptian/Levantine/MSA smoothly)
+            String dialect = prefs.getString("stt_dialect", "ar-YE");
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, dialect);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, dialect);
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-            // Fast automatic pickup without waiting for Enter/OK
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L);
             recognizer.startListening(intent);
@@ -292,7 +423,7 @@ public class VoiceListenService extends Service {
     }
 
     private void scheduleRestart(long delayMs) {
-        if (!running || restartScheduled) return;
+        if (!running || restartScheduled || ttsSpeaking) return;
         restartScheduled = true;
         mainHandler.postDelayed(this::startListeningNow, delayMs);
     }
@@ -308,6 +439,22 @@ public class VoiceListenService extends Service {
         }
     }
 
+    private String yemeniPreReply(String spoken) {
+        if (spoken.contains("الغي") || spoken.contains("تراجع") || spoken.contains("كنسل")) {
+            return "تمام، دحين بألغي آخر أمر وأرجّع كل شي زي ما كان.";
+        }
+        if (spoken.contains("انسخ")) {
+            return "حاضر، دحين بأنسخ لك المطلوب.";
+        }
+        if (spoken.contains("انقل")) {
+            return "أبشر، دحين بأنقل لك الملف.";
+        }
+        if (spoken.contains("افتح") || spoken.contains("شغل") || spoken.contains("فك")) {
+            return "تمام، دحين بأفتح لك المطلوب.";
+        }
+        return "أبشر، دحين بأنفذ طلبك.";
+    }
+
     private void sendCommandImmediately(String spoken) {
         String host = prefs.getString("ip", "").trim();
         String code = prefs.getString("pin", "").trim();
@@ -315,19 +462,24 @@ public class VoiceListenService extends Service {
 
         if (code.isEmpty()) {
             emitLog("⚠ سمعت: " + spoken + " (أدخل الرمز السري أولاً لإرساله للكمبيوتر)");
+            speakYemeni("أدخل الرمز السري أول عشان أرسل الأمر للكمبيوتر.");
             return;
         }
 
         emitLog("🎤 قلت: " + spoken);
+        speakYemeni(yemeniPreReply(spoken));
+
         new Thread(() -> {
             String reply = PcClient.exchange(prefs, host, code, spoken, bt);
             emitLog(reply);
             updateNotification("آخر رد: " + reply.replace("\n", " "));
+            mainHandler.post(() -> speakYemeni(reply));
         }).start();
     }
 
     private void stopEverything(String reason) {
         running = false;
+        ttsSpeaking = false;
         prefs.edit().putBoolean("mic_always_on", false).apply();
         if (mainHandler != null) mainHandler.removeCallbacksAndMessages(null);
         releaseRecognizer();
