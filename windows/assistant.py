@@ -54,7 +54,9 @@ CFG = os.path.join(BASE, "config.json")
 CMDS = os.path.join(BASE, "commands.json")
 CHAT_FILE = os.path.join(BASE, "chat_history.json")
 MEMORY_MAX_STORED = 40
-MEMORY_SEND_COUNT = 20
+MEMORY_SEND_COUNT = 8
+VISION_MEMORY_SEND_COUNT = 4
+VISION_MAX_WIDTH = 1024
 UNDO_DIR = os.path.join(os.path.expanduser("~"), ".ai_assistant_undo")
 SHARED_DIR = os.path.join(os.path.expanduser("~"), "AssistantShared", "Received")
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB safety limit
@@ -89,7 +91,10 @@ ENV_KEYS = [
 
 # جلسة HTTP دائمة لتقليل زمن الاتصال في كل طلب
 HTTP = requests.Session()
-_models_cache = {"text": [], "vision": [], "ts": 0.0, "key": ""}
+_models_cache = {"text": [], "vision": [], "ts": 0.0}
+_key_cooldown = {}  # {api_key: (resume_timestamp, reason_ar)}
+_key_state_lock = threading.Lock()
+_last_handled_cmd = {"text": "", "ts": 0.0}
 
 PROMPT = """أنت مساعد ذكي يمني يتحكم بويندوز 10 مرئياً أمام المستخدم (تحريك الماوس، التظليل، النسخ، التركيز على النوافذ، والنظر إلى الشاشة).
 مهم جداً:
@@ -166,7 +171,7 @@ def remember_turn(role, content):
     txt = str(content or "").strip()
     if not txt or role not in ("user", "assistant"):
         return
-    txt = txt[:650]
+    txt = txt[:450]
     with chat_memory_lock:
         # تجنب تكرار نفس النتيجة المتتالية
         if chat_memory and chat_memory[-1]["role"] == role and chat_memory[-1]["content"] == txt:
@@ -180,7 +185,12 @@ def remember_turn(role, content):
             pass
 
 
-def get_memory_snapshot(limit=MEMORY_SEND_COUNT):
+def get_memory_snapshot(limit=None):
+    if limit is None:
+        try:
+            limit = max(2, min(20, int(config.get("memory_send_count", MEMORY_SEND_COUNT))))
+        except Exception:
+            limit = MEMORY_SEND_COUNT
     with chat_memory_lock:
         return [dict(m) for m in chat_memory[-limit:]]
 
@@ -1725,22 +1735,79 @@ def script_request(wanted):
 
 def context():
     w, h = screen_size()
-    titles = [t for _, t in windows()][:15]
+    titles = [t for _, t in windows()][:8]
     return (
-        f"\nدقة الشاشة: {w}x{h} | الماوس المرئي متاح: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes'}"
-        "\nللنوافذ المفتوحة أو التظليل أو النسخ لا تفتح CMD أبداً، استخدم copy_line / copy_all / focus_window / gui_steps / look_screen."
+        f"\nدقة الشاشة: {w}x{h} | الماوس: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes'}"
         "\nالنوافذ المفتوحة: " + " | ".join(titles)
-        + "\nالسكربتات (الأحدث أولاً): " + " | ".join(scripts()[:20])
+        + "\nالسكربتات: " + " | ".join(scripts()[:8])
     )
 
 
-def get_cached_models(headers, key, vision=False):
-    """يخزن قائمة النماذج المجانية 30 دقيقة لتجنب بطء الطلب في كل أمر"""
+def _key_label(key, all_k):
+    try:
+        idx = all_k.index(key) + 1
+    except ValueError:
+        idx = 1
+    tail = key[-4:] if len(key) >= 4 else "****"
+    return f"#{idx} (..{tail})"
+
+
+def _classify_key_failure(status_code, body_text=""):
+    """يحدد هل الخطأ خاص بالمفتاح/الحصة ومدة الإيقاف المؤقت بالثواني قبل التحويل المباشر للمفتاح الآخر"""
+    low = (body_text or "").lower()
+    if status_code in (401, 403):
+        return 21600, f"مرفوض ({status_code})"
+    daily_hints = ("daily", "per day", "quota", "insufficient", "credit", "billing", "balance", "exhausted", "exceeded")
+    if status_code == 402 or (status_code in (400, 429, 500, 503) and any(h in low for h in daily_hints)):
+        return 3600, f"انتهت الحصة/الرصيد ({status_code})"
+    if status_code == 429 or "rate limit" in low or "too many requests" in low:
+        return 900, "تجاوز حد الطلبات (429)"
+    return 0, ""
+
+
+def _mark_key_cooldown(key, seconds, reason):
+    if seconds <= 0:
+        return
+    with _key_state_lock:
+        _key_cooldown[key] = (time.time() + seconds, reason)
+
+
+def _order_keys_by_health(keys):
+    """يرتب المفاتيح بدءاً من المفتاح النشط السليم مع تأجيل المفاتيح المتوقفة مؤقتاً"""
     now = time.time()
-    if _models_cache["key"] == key and (now - _models_cache["ts"]) < MODEL_CACHE_TTL and _models_cache["text"]:
+    start_idx = config.get("key_index", 0)
+    if not isinstance(start_idx, int) or start_idx < 0 or start_idx >= len(keys):
+        start_idx = 0
+    rotated = keys[start_idx:] + keys[:start_idx]
+    healthy, cooling = [], []
+    with _key_state_lock:
+        for k in rotated:
+            until, _reason = _key_cooldown.get(k, (0.0, ""))
+            if until > now:
+                cooling.append((until, k))
+            else:
+                if k in _key_cooldown:
+                    _key_cooldown.pop(k, None)
+                healthy.append(k)
+    cooling.sort(key=lambda x: x[0])
+    return healthy + [k for _, k in cooling]
+
+
+def get_cached_models(headers, vision=False):
+    """يخزن قائمة النماذج المجانية 30 دقيقة بشكل مشترك لكل المفاتيح لتجنب استهلاك طلبات إضافية"""
+    now = time.time()
+    if (now - _models_cache["ts"]) < MODEL_CACHE_TTL and _models_cache["text"]:
         return list(_models_cache["vision"] if vision else _models_cache["text"])
 
     r = HTTP.get(API + "/models", headers=headers, timeout=12)
+    if r.status_code in (401, 402, 403, 429):
+        err_body = ""
+        try:
+            err_body = r.text[:400]
+        except Exception:
+            pass
+        secs, reason = _classify_key_failure(r.status_code, err_body)
+        raise RuntimeError(f"KEY_ERR|{secs}|{reason or r.status_code}")
     r.raise_for_status()
     skip = ("embed", "image", "tts", "whisper", "video", "rerank", "guard", "audio")
     all_free = [
@@ -1755,7 +1822,6 @@ def get_cached_models(headers, key, vision=False):
     _models_cache["text"] = text_models
     _models_cache["vision"] = vision_models
     _models_cache["ts"] = now
-    _models_cache["key"] = key
     return list(vision_models if vision else text_models)
 
 
@@ -1773,81 +1839,146 @@ def all_keys():
 
 
 def ask_ai(text, image_b64=None):
-    keys = all_keys()
-    if not keys:
+    all_k = all_keys()
+    if not all_k:
         raise RuntimeError('أضف مفاتيحك في config.json تحت "api_keys": [...] أو "api_key"، أو عبر UNOROUTER_API_KEY')
-    if config.get("key_index", 0) < len(keys):
-        keys.insert(0, keys.pop(config.get("key_index", 0)))
 
+    keys = _order_keys_by_health(all_k)
     is_vision = bool(image_b64)
     model_cfg_key = "vision_model" if is_vision else "model"
-    timeout_sec = 20 if is_vision else 12
+    timeout_sec = 28 if is_vision else 18
+    max_tokens = 580 if is_vision else 420
     error = "لا توجد نماذج مجانية"
+    failed_any_key = False
 
-    for number, key in enumerate(keys, 1):
+    recent_turns = get_memory_snapshot(VISION_MEMORY_SEND_COUNT if is_vision else None)
+    user_label = f"{text} [مرفق صورة الشاشة]" if is_vision else text
+    if is_vision:
+        img_mime = "image/png" if image_b64.startswith("iVBORw0KGgo") else "image/jpeg"
+        messages = [
+            {"role": "system", "content": VISION_PROMPT + "\n" + context()},
+            *recent_turns,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": f"data:{img_mime};base64," + image_b64}},
+                ],
+            },
+        ]
+    else:
+        messages = [
+            {"role": "system", "content": PROMPT + "، ".join(commands) + context()},
+            *recent_turns,
+            {"role": "user", "content": text},
+        ]
+
+    for pos, key in enumerate(keys):
+        klabel = _key_label(key, all_k)
         headers = {"Authorization": "Bearer " + key}
         try:
-            models = get_cached_models(headers, key, vision=is_vision)
-        except Exception as e:
-            error = f"المفتاح {number}: {e}"
+            models = get_cached_models(headers, vision=is_vision)
+        except requests.exceptions.ConnectionError as e:
+            _mark_key_cooldown(key, 60, "تعذر الاتصال")
+            error = f"المفتاح {klabel}: تعذر الاتصال ({e})"
+            failed_any_key = True
             continue
+        except Exception as e:
+            msg = str(e)
+            if msg.startswith("KEY_ERR|"):
+                _, secs_s, reason = msg.split("|", 2)
+                _mark_key_cooldown(key, int(secs_s or 900), reason)
+                error = f"المفتاح {klabel}: {reason}"
+                if pos + 1 < len(keys):
+                    nxt = _key_label(keys[pos + 1], all_k)
+                    root.after(0, log, f"🔄 {klabel} {reason} — تحويل مباشر إلى {nxt}", "info")
+            else:
+                error = f"المفتاح {klabel}: {e}"
+            failed_any_key = True
+            continue
+
         preferred = config.get(model_cfg_key, "")
         if preferred in models:
             models.remove(preferred)
             models.insert(0, preferred)
 
-        recent_turns = get_memory_snapshot()
-        user_label = f"{text} [مرفق صورة الشاشة]" if is_vision else text
-
-        if is_vision:
-            img_mime = "image/png" if image_b64.startswith("iVBORw0KGgo") else "image/jpeg"
-            messages = [
-                {"role": "system", "content": VISION_PROMPT + "\n" + context()},
-                *recent_turns[-12:],
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": text},
-                        {"type": "image_url", "image_url": {"url": f"data:{img_mime};base64," + image_b64}},
-                    ],
-                },
-            ]
-        else:
-            messages = [
-                {"role": "system", "content": PROMPT + "، ".join(commands) + context()},
-                *recent_turns,
-                {"role": "user", "content": text},
-            ]
-
-        for model in models[:4]:
+        # نحاول نموذجين كحد أقصى لكل مفتاح لتجنب استنزاف الحصة اليومية
+        for model in models[:2]:
             try:
                 r = HTTP.post(
                     API + "/chat/completions",
                     headers=headers,
                     timeout=timeout_sec,
-                    json={"model": model, "messages": messages},
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "max_tokens": max_tokens,
+                        "temperature": 0.2,
+                    },
                 )
-                if r.status_code in (401, 402, 403):
-                    error = f"المفتاح {number} مرفوض ({r.status_code})"
-                    break
-                r.raise_for_status()
-                out = r.json()["choices"][0]["message"]["content"]
-                data = json.loads(re.search(r"\{.*\}", out, re.S).group())
+                body_preview = ""
+                if r.status_code >= 400:
+                    try:
+                        body_preview = r.text[:500]
+                    except Exception:
+                        pass
+                    cool_secs, reason = _classify_key_failure(r.status_code, body_preview)
+                    if cool_secs > 0:
+                        _mark_key_cooldown(key, cool_secs, reason)
+                        error = f"المفتاح {klabel}: {reason}"
+                        failed_any_key = True
+                        if pos + 1 < len(keys):
+                            nxt = _key_label(keys[pos + 1], all_k)
+                            root.after(0, log, f"🔄 {klabel} {reason} — تحويل فوري إلى المفتاح {nxt}", "info")
+                        break
+                    r.raise_for_status()
+
+                payload = r.json()
+                # بعض البوابات تعيد خطأ الحصة داخل JSON حتى مع HTTP 200
+                if "error" in payload and not payload.get("choices"):
+                    err_txt = json.dumps(payload.get("error"), ensure_ascii=False)
+                    cool_secs, reason = _classify_key_failure(429, err_txt)
+                    if cool_secs > 0:
+                        _mark_key_cooldown(key, cool_secs, reason)
+                        error = f"المفتاح {klabel}: {reason}"
+                        failed_any_key = True
+                        if pos + 1 < len(keys):
+                            nxt = _key_label(keys[pos + 1], all_k)
+                            root.after(0, log, f"🔄 {klabel} {reason} — تحويل فوري إلى المفتاح {nxt}", "info")
+                        break
+                    raise RuntimeError(err_txt[:200])
+
+                out = payload["choices"][0]["message"]["content"]
+                m_json = re.search(r"\{.*\}", out, re.S)
+                if not m_json:
+                    error = f"{model}: رد غير صالح"
+                    continue
+                data = json.loads(m_json.group())
+                new_idx = all_k.index(key)
+                changed = (config.get(model_cfg_key) != model) or (config.get("key_index") != new_idx)
                 config[model_cfg_key] = model
-                config["key_index"] = all_keys().index(key)
-                save(CFG, config)
+                config["key_index"] = new_idx
+                if changed:
+                    save(CFG, config)
+                if failed_any_key and pos > 0:
+                    root.after(0, log, f"✅ تم إكمال الطلب بنجاح عبر المفتاح {klabel}", "ok")
                 remember_turn("user", user_label)
                 ai_summary = str(data.get("reply", "")).strip()
                 act = str(data.get("action", "")).strip()
                 val = str(data.get("value", "")).strip()
                 if act and act != "chat":
-                    extra = f" [نفّذت: {act}" + (f" -> {val[:140]}" if val else "") + "]"
+                    extra = f" [نفّذت: {act}" + (f" -> {val[:100]}" if val else "") + "]"
                     ai_summary = (ai_summary + extra).strip()
                 if ai_summary:
                     remember_turn("assistant", ai_summary)
                 return data
+            except requests.exceptions.ConnectionError as e:
+                _mark_key_cooldown(key, 60, "تعذر الاتصال")
+                error = f"المفتاح {klabel}: تعذر الاتصال ({e})"
+                failed_any_key = True
+                break
             except Exception as e:
-                error = f"{model}: {e}"
+                error = f"{klabel}/{model}: {e}"
     raise RuntimeError(error)
 
 
@@ -1856,7 +1987,7 @@ def look_at_screen_and_act(request_text):
 
     def work():
         try:
-            b64 = capture_screen_jpeg_b64()
+            b64 = capture_screen_jpeg_b64(max_width=VISION_MAX_WIDTH, quality=68)
             data = ask_ai(request_text, image_b64=b64)
             root.after(0, execute, data)
         except Exception as e:
@@ -1902,7 +2033,8 @@ def status(text, color):
 def ok(msg, speak=True):
     log("✔ " + msg, "ok")
     status("تم التنفيذ", GREEN)
-    remember_turn("assistant", f"[نتيجة التنفيذ]: ✔ {msg}")
+    if (time.time() - _last_ai_reply_ts) > 2.5:
+        remember_turn("assistant", f"[نتيجة التنفيذ]: ✔ {msg}")
     if speak and (time.time() - _last_ai_reply_ts) > 2.5:
         speak_async(yemeni_done_from_msg(msg))
 
@@ -2041,6 +2173,12 @@ def handle(text, spoken=False):
     text = text.strip()
     if not text:
         return
+    # منع إرسال نفس الأمر مرتين متتاليتين خلال 2.5 ثانية (حماية من استنزاف حصة API)
+    now_cmd = time.time()
+    if text == _last_handled_cmd["text"] and (now_cmd - _last_handled_cmd["ts"]) < 2.5:
+        return
+    _last_handled_cmd["text"] = text
+    _last_handled_cmd["ts"] = now_cmd
     if not spoken:
         log("أنت: " + text, "you")
     else:
@@ -2190,8 +2328,8 @@ def test_ai():
 # ============================================================
 
 def record(stream, limit=None):
-    """يسجل كلامك وينتظر حتى تنهي جملتك طبيعياً (~1.9 ثانية صمت) بدون قطع الكلام في المنتصف"""
-    frames, silent, spoke, peak, noise, count = [], 0, False, 0, [], 0
+    """يسجل كلامك وينتظر حتى تنهي جملتك طبيعياً (~1.9 ثانية صمت) ويتجاهل الضوضاء القصيرة لحماية حصة API"""
+    frames, silent, spoke, peak, noise, count, loud_streak = [], 0, False, 0, [], 0, 0
     while listening or limit:
         if not limit and tts_speaking:
             break
@@ -2201,11 +2339,13 @@ def record(stream, limit=None):
         peak, count = max(peak, level), count + 1
         if len(noise) < 6:
             noise.append(level)
-        threshold = max(60, min(noise) * 2.3)
+        threshold = max(140, min(noise) * 2.8)
         loud = level > threshold
         if not limit and count % 5 == 0:
             root.after(0, meter, level, int(threshold))
-        spoke = spoke or loud
+        loud_streak = loud_streak + 1 if loud else 0
+        if not spoke and loud_streak >= 2:
+            spoke = True
         silent = 0 if loud else silent + 1
         frames.append(chunk)
         if not spoke:
@@ -2264,7 +2404,7 @@ def listen_loop():
                     text = recognizer.recognize_google(audio, language=fallback_lang)
                 except sr.UnknownValueError:
                     continue
-            if text and text.strip():
+            if text and len(text.strip()) >= 2:
                 root.after(0, heard, text.strip())
         except sr.RequestError as e:
             root.after(0, log, f"⚠ مشكلة مؤقتة بالإنترنت، أواصل الاستماع: {e}", "bad")
