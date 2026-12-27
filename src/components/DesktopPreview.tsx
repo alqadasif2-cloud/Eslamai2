@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
-import { Info } from "lucide-react";
+import { Download, Info } from "lucide-react";
+import { ANDROID_FILES } from "../data/androidFiles";
 
 type LogTag = "you" | "info" | "ok" | "bad" | "warn";
 
@@ -184,14 +185,36 @@ export function DesktopPreview() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-start gap-2.5 rounded-lg border border-blue-500/20 bg-blue-500/10 px-4 py-3 text-sm text-blue-200">
-        <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />
-        <p>
-          هذه <span className="font-semibold text-white">معاينة مرئية طبق الأصل</span> لواجهة
-          سطح المكتب المصممة بـ <code className="rounded bg-[#0f172a] px-1.5 py-0.5 text-xs">Tkinter</code>{" "}
-          في ملف <code className="rounded bg-[#0f172a] px-1.5 py-0.5 text-xs">assistant.py</code>{" "}
-          (نفس الألوان والأزرار وقائمة الأوامر الافتراضية). لم يتم تنفيذ أي أوامر ويندوز أو استدعاءات خارجية، ولم تُمس ملفات المستودع.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-500/20 bg-blue-500/10 px-4 py-3 text-sm text-blue-200">
+        <div className="flex items-start gap-2.5">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />
+          <p>
+            هذه <span className="font-semibold text-white">معاينة مرئية طبق الأصل</span> لواجهة
+            سطح المكتب المصممة بـ <code className="rounded bg-[#0f172a] px-1.5 py-0.5 text-xs">Tkinter</code>{" "}
+            في ملف <code className="rounded bg-[#0f172a] px-1.5 py-0.5 text-xs">assistant.py</code>{" "}
+            (نفس الألوان والأزرار وقائمة الأوامر الافتراضية). لم يتم تنفيذ أي أوامر ويندوز أو استدعاءات خارجية، ولم تُمس ملفات المستودع.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            const py = ANDROID_FILES.find((f) => f.path === "windows/assistant.py");
+            if (!py) return;
+            const blob = new Blob([py.content], { type: "text/x-python;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "assistant.py";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
+        >
+          <Download className="h-3.5 w-3.5" />
+          تنزيل السكربت (assistant.py)
+        </button>
       </div>
 
       {/* Faithful Tkinter Window Mockup (820x560 proportions) */}

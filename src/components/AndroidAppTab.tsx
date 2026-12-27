@@ -28,12 +28,12 @@ interface SharedPreviewItem {
 }
 
 const FIXES = [
-  "مجيب صوتي يمني بمرحلتين (قبل التنفيذ: «تمام دحين بأفتح لك...»، وبعده: «خلاص فتحت لك...») مع زر تشغيل/إيقاف وتحكم صوتي («شغل الصوت» / «اطفي الصوت»).",
-  "اختيار صوت يمني ذكر أو أنثى: على الكمبيوتر عبر edge-tts بأصوات يمنية أصلية (ar-YE-SalehNeural لصالح / ar-YE-MaryamNeural لمريم) وتشغيل مدمج بـ winmm.dll دون pygame، وعلى الهاتف عبر TextToSpeech مع ضبط النبرة واللغة ar-YE.",
-  "فهم جميع اللهجات العربية: تعرّف صوتي بلهجة يمنية (ar-YE) مع بديل تلقائي (ar-SA)، وتوحيد مفردات اليمنية/الخليجية/المصرية/الشامية/العراقية/الفصحى (مثل: أشتي/ذلحين/فك/أبي/عايز/بدي/هسه/كنسل) مع توجيه الذكاء للرد باللهجة اليمنية.",
-  "حماية من الصدى (Echo Guard): يتوقف المايك الدائم تلقائياً أثناء كلام المجيب الصوتي ثم يعود للاستماع بعد انتهاء النطق فلا يسمع نفسه.",
-  "تحكم مرئي بالماوس والكيبورد ورؤية الشاشة (pyautogui/ctypes + pillow) + مسار محلي فوري (0ms) وكاش نماذج 30 دقيقة لسرعة استجابة عالية.",
-  "الحافظة المشتركة وتبادل الملفات/الصور/الفيديوهات بالاتجاهين + نظام التراجع عن آخر أمر (Undo) + مسار GitHub Actions الجاهز لبناء APK.",
+  "ذاكرة محادثة كاملة مثل شات جي بي تي (chat_history.json): يتذكر آخر 20 رسالة ونتائج التنفيذ تلقائياً فلا تحتاج لإعادة الشرح، مع زر وأمر صوتي «محادثة جديدة».",
+  "انتظار طبيعي حتى تنتهي من الكلام: على الهاتف يجمع مقاطع كلامك وينتظر 2.2 ثانية صمت قبل الإرسال (ومساحة سريعة للأوامر القصيرة مثل الغي/وقف)، وعلى الكمبيوتر ينتظر ~1.9 ثانية صمت دون قطع الجملة في المنتصف.",
+  "إصلاح رؤية الشاشة بدون حظر مضاد الفيروسات وبدون pyscreeze/Pillow: التقاط مباشر عبر Win32 GDI (ctypes) وضغط PNG نقي ببايثون بدون PowerShell أو أي استثناء في Windows Defender.",
+  "زر «📥 تثبيت الصوت» لتثبيت edge-tts داخل نفس نسخة بايثون الحالية (sys.executable -m pip) مع إعادة التحميل التلقائي دون إعادة تشغيل السكربت.",
+  "إصلاح نطق إجابات الذكاء الاصطناعي بالصوت اليمني وتنظيف الردود على الهاتف (VoiceListenService.java) مع زر «🔊 اختبار» وتشغيل winmm.dll / MediaPlayer.",
+  "الحافظة المشتركة وتبادل الملفات/الصور/الفيديوهات بالاتجاهين + نظام التراجع (Undo) + مسار GitHub Actions الجاهز لبناء APK.",
 ];
 
 export function AndroidAppTab() {
@@ -90,6 +90,33 @@ export function AndroidAppTab() {
     } catch {
       // Clipboard may be blocked in restricted iframe
     }
+  };
+
+  const handleDownload = (pathOrName: string, content: string, mime = "text/plain;charset=utf-8") => {
+    const fileName = pathOrName.split("/").pop() || pathOrName;
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadConfigTemplate = () => {
+    const template = JSON.stringify(
+      {
+        api_keys: ["PUT_FIRST_API_KEY_HERE", "PUT_SECOND_API_KEY_HERE"],
+        tts_enabled: true,
+        tts_gender: "male",
+        stt_dialect: "ar-YE",
+      },
+      null,
+      2
+    );
+    handleDownload("config.json", template, "application/json;charset=utf-8");
   };
 
   const pushLog = (msg: string) => {
@@ -150,14 +177,44 @@ export function AndroidAppTab() {
             <button
               type="button"
               onClick={() => {
-                const wf = ANDROID_FILES.find((f) => f.path === ".github/workflows/build.yml");
-                if (wf) handleCopy(wf.path, wf.content);
+                const py = ANDROID_FILES.find((f) => f.path === "windows/assistant.py");
+                if (py) handleDownload(py.path, py.content, "text/x-python;charset=utf-8");
               }}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
             >
+              <Download className="h-3.5 w-3.5" />
+              تنزيل assistant.py
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const req = ANDROID_FILES.find((f) => f.path === "windows/requirements.txt");
+                if (req) handleDownload(req.path, req.content, "text/plain;charset=utf-8");
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-slate-700 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-600"
+            >
+              <Download className="h-3.5 w-3.5" />
+              تنزيل requirements.txt
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadConfigTemplate}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-amber-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-500"
+            >
+              <Download className="h-3.5 w-3.5" />
+              تنزيل قالب config.json
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const wf = ANDROID_FILES.find((f) => f.path === ".github/workflows/build.yml");
+                if (wf) handleCopy(wf.path, wf.content);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 ring-1 ring-slate-700 transition-colors hover:bg-slate-700"
+            >
               {copiedPath === ".github/workflows/build.yml" ? (
                 <>
-                  <Check className="h-3.5 w-3.5" />
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
                   تم نسخ build.yml
                 </>
               ) : (
@@ -489,23 +546,33 @@ export function AndroidAppTab() {
             <span dir="ltr" className="truncate font-mono text-xs font-semibold text-white">
               {activeFile.path}
             </span>
-            <button
-              type="button"
-              onClick={() => handleCopy(activeFile.path, activeFile.content)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0f172a] px-2.5 py-1 text-xs text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
-            >
-              {copiedPath === activeFile.path ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  تم النسخ
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  نسخ
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleDownload(activeFile.path, activeFile.content)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
+              >
+                <Download className="h-3.5 w-3.5" />
+                تنزيل الملف
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopy(activeFile.path, activeFile.content)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0f172a] px-2.5 py-1 text-xs text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+              >
+                {copiedPath === activeFile.path ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    تم النسخ
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    نسخ
+                  </>
+                )}
+              </button>
+            </div>
           </div>
           <div
             dir="ltr"

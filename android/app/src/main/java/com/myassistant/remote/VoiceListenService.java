@@ -43,6 +43,8 @@ public class VoiceListenService extends Service {
     private static final String CHANNEL_ID = "assistant_mic_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final int MAX_LOG = 80;
+    private static final long SILENCE_COMMIT_MS = 2200L;
+    private static final long QUICK_CMD_COMMIT_MS = 950L;
     private static final Pattern EMOJI_STRIP = Pattern.compile("[✔✖↩🎤📱💻📋📎🖼🎬🎵📄👁⚡●▮⚠]+");
 
     private static volatile boolean running = false;
@@ -57,6 +59,8 @@ public class VoiceListenService extends Service {
     private SharedPreferences prefs;
     private PowerManager.WakeLock wakeLock;
     private boolean restartScheduled = false;
+    private final StringBuilder pendingUtterance = new StringBuilder();
+    private final Runnable commitUtteranceRunnable = this::commitPendingUtterance;
 
     public static boolean isRunning() {
         return running;
@@ -127,7 +131,10 @@ public class VoiceListenService extends Service {
         Locale ye = new Locale("ar", "YE");
         int res = tts.setLanguage(ye);
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts.setLanguage(new Locale("ar"));
+            int arRes = tts.setLanguage(new Locale("ar"));
+            if (arRes == TextToSpeech.LANG_MISSING_DATA || arRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                emitLog("⚠ بيانات الصوت العربي غير مثبتة على الهاتف — ثبّت اللغة العربية في إعدادات تحويل النص إلى كلام.");
+            }
         }
 
         // Choose matching male/female Arabic voice when available on device
@@ -168,11 +175,44 @@ public class VoiceListenService extends Service {
         tts.setSpeechRate(1.02f);
     }
 
+    private String extractCleanReplyForSpeech(String raw) {
+        if (raw == null) return "";
+        String[] lines = raw.split("\\r?\\n");
+        StringBuilder ai = new StringBuilder();
+        StringBuilder fallback = new StringBuilder();
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            if (t.startsWith("أنت:") || t.startsWith("📱 قلت:") || t.startsWith("قلت:")) continue;
+            if (t.startsWith("المساعد:")) {
+                String body = t.substring("المساعد:".length()).trim();
+                if (!body.isEmpty()) {
+                    if (ai.length() > 0) ai.append(" ");
+                    ai.append(body);
+                }
+                continue;
+            }
+            if (t.startsWith("الرد:")) {
+                String body = t.substring("الرد:".length()).trim();
+                if (!body.isEmpty()) {
+                    if (ai.length() > 0) ai.append(" ");
+                    ai.append(body);
+                }
+                continue;
+            }
+            if (t.equals("✔ تم التنفيذ") || t.equals("تم التنفيذ")) continue;
+            if (fallback.length() > 0) fallback.append(" ");
+            fallback.append(t);
+        }
+        String picked = ai.length() > 0 ? ai.toString() : fallback.toString();
+        return EMOJI_STRIP.matcher(picked).replaceAll(" ").replaceAll("\\s+", " ").trim();
+    }
+
     private void speakYemeni(String raw) {
         if (!prefs.getBoolean("tts_enabled", true) || !ttsReady || tts == null) return;
-        String clean = EMOJI_STRIP.matcher(raw == null ? "" : raw).replaceAll(" ").replaceAll("\\s+", " ").trim();
+        String clean = extractCleanReplyForSpeech(raw);
         if (clean.isEmpty()) return;
-        if (clean.length() > 180) clean = clean.substring(0, 180);
+        if (clean.length() > 420) clean = clean.substring(0, 420);
 
         applyVoicePreferences();
         ttsSpeaking = true;
@@ -182,6 +222,9 @@ public class VoiceListenService extends Service {
     }
 
     private void pauseRecognizerForSpeech() {
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(commitUtteranceRunnable);
+        }
         if (recognizer != null) {
             try {
                 recognizer.cancel();
@@ -334,7 +377,10 @@ public class VoiceListenService extends Service {
 
             @Override
             public void onBeginningOfSpeech() {
-                if (running) emitStatus("● أسمع كلامك…");
+                if (!running) return;
+                // إذا استأنف المستخدم الكلام بعد وقفة قصيرة، ألغِ مؤقت الإرسال ليُكمل جملته
+                mainHandler.removeCallbacks(commitUtteranceRunnable);
+                emitStatus("● أسمع كلامك… خذ وقتك حتى تنتهي");
             }
 
             @Override
@@ -345,7 +391,13 @@ public class VoiceListenService extends Service {
 
             @Override
             public void onEndOfSpeech() {
-                if (running) emitStatus("● جار فهم الأمر…");
+                if (running) {
+                    if (pendingUtterance.length() > 0) {
+                        emitStatus("● أنتظر إن كنت ستكمل كلامك…");
+                    } else {
+                        emitStatus("● جار التقاط كلامك…");
+                    }
+                }
             }
 
             @Override
@@ -371,13 +423,15 @@ public class VoiceListenService extends Service {
                 if (matches != null && !matches.isEmpty()) {
                     String spoken = matches.get(0).trim();
                     if (!spoken.isEmpty()) {
-                        lastSpoken = spoken;
-                        emitFinalSpoken(spoken);
-                        updateNotification("آخر أمر: " + spoken);
-                        sendCommandImmediately(spoken);
+                        if (pendingUtterance.length() > 0) pendingUtterance.append(" ");
+                        pendingUtterance.append(spoken);
+                        String combined = pendingUtterance.toString().trim();
+                        lastSpoken = combined;
+                        emitPartial(combined);
+                        scheduleCommitUtterance(combined);
                     }
                 }
-                if (!ttsSpeaking) scheduleRestart(250);
+                if (!ttsSpeaking) scheduleRestart(180);
             }
 
             @Override
@@ -388,7 +442,11 @@ public class VoiceListenService extends Service {
                 if (partial != null && !partial.isEmpty()) {
                     String live = partial.get(0).trim();
                     if (!live.isEmpty()) {
-                        emitPartial(live);
+                        mainHandler.removeCallbacks(commitUtteranceRunnable);
+                        String preview = pendingUtterance.length() > 0
+                                ? pendingUtterance.toString().trim() + " " + live
+                                : live;
+                        emitPartial(preview);
                     }
                 }
             }
@@ -396,6 +454,29 @@ public class VoiceListenService extends Service {
             @Override
             public void onEvent(int eventType, Bundle params) {}
         });
+    }
+
+    private boolean isQuickStandaloneCommand(String text) {
+        String t = text.trim();
+        return t.equals("الغي") || t.equals("تراجع") || t.equals("كنسل")
+                || t.equals("اسكت") || t.equals("وقف") || t.equals("خلاص");
+    }
+
+    private void scheduleCommitUtterance(String combined) {
+        mainHandler.removeCallbacks(commitUtteranceRunnable);
+        long delay = isQuickStandaloneCommand(combined) ? QUICK_CMD_COMMIT_MS : SILENCE_COMMIT_MS;
+        mainHandler.postDelayed(commitUtteranceRunnable, delay);
+    }
+
+    private void commitPendingUtterance() {
+        if (!running || pendingUtterance.length() == 0) return;
+        String fullSentence = pendingUtterance.toString().trim();
+        pendingUtterance.setLength(0);
+        if (fullSentence.isEmpty()) return;
+        lastSpoken = fullSentence;
+        emitFinalSpoken(fullSentence);
+        updateNotification("آخر أمر: " + fullSentence);
+        sendCommandImmediately(fullSentence);
     }
 
     private void startListeningNow() {
@@ -413,8 +494,10 @@ public class VoiceListenService extends Service {
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L);
+            // مدة انتظار طبيعية تشبه الذكاء الاصطناعي الصوتي حتى ينهي المستخدم كلامه بالكامل
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L);
             recognizer.startListening(intent);
         } catch (Exception e) {
             releaseRecognizer();
@@ -452,7 +535,7 @@ public class VoiceListenService extends Service {
         if (spoken.contains("افتح") || spoken.contains("شغل") || spoken.contains("فك")) {
             return "تمام، دحين بأفتح لك المطلوب.";
         }
-        return "أبشر، دحين بأنفذ طلبك.";
+        return "";
     }
 
     private void sendCommandImmediately(String spoken) {
@@ -467,12 +550,16 @@ public class VoiceListenService extends Service {
         }
 
         emitLog("🎤 قلت: " + spoken);
-        speakYemeni(yemeniPreReply(spoken));
+        String pre = yemeniPreReply(spoken);
+        if (!pre.isEmpty()) {
+            speakYemeni(pre);
+        }
 
         new Thread(() -> {
             String reply = PcClient.exchange(prefs, host, code, spoken, bt);
-            emitLog(reply);
-            updateNotification("آخر رد: " + reply.replace("\n", " "));
+            String cleanForUi = extractCleanReplyForSpeech(reply);
+            emitLog(cleanForUi.isEmpty() ? reply : cleanForUi);
+            updateNotification("آخر رد: " + (cleanForUi.isEmpty() ? reply : cleanForUi));
             mainHandler.post(() -> speakYemeni(reply));
         }).start();
     }
@@ -480,6 +567,7 @@ public class VoiceListenService extends Service {
     private void stopEverything(String reason) {
         running = false;
         ttsSpeaking = false;
+        pendingUtterance.setLength(0);
         prefs.edit().putBoolean("mic_always_on", false).apply();
         if (mainHandler != null) mainHandler.removeCallbacksAndMessages(null);
         releaseRecognizer();

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import ctypes
 import datetime
+import importlib
 import io
 import json
 import mimetypes
@@ -10,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, scrolledtext
 import requests
@@ -49,6 +52,9 @@ except Exception:
 BASE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 CFG = os.path.join(BASE, "config.json")
 CMDS = os.path.join(BASE, "commands.json")
+CHAT_FILE = os.path.join(BASE, "chat_history.json")
+MEMORY_MAX_STORED = 40
+MEMORY_SEND_COUNT = 20
 UNDO_DIR = os.path.join(os.path.expanduser("~"), ".ai_assistant_undo")
 SHARED_DIR = os.path.join(os.path.expanduser("~"), "AssistantShared", "Received")
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB safety limit
@@ -71,8 +77,15 @@ DIALECTS = {
     "فصحى / عام (ar)": "ar",
 }
 
-# ضع مفتاحك في متغير البيئة UNOROUTER_API_KEY أو داخل config.json تحت المفتاح "api_key"
-ENV_KEYS = [k for k in [os.environ.get("UNOROUTER_API_KEY", "").strip()] if k]
+# ضع مفاتيحك في config.json تحت "api_keys": ["مفتاح1", "مفتاح2"] أو "api_key"، أو عبر متغيرات البيئة UNOROUTER_API_KEYS / UNOROUTER_API_KEY
+ENV_KEYS = [
+    k.strip()
+    for k in (
+        os.environ.get("UNOROUTER_API_KEY", ""),
+        *os.environ.get("UNOROUTER_API_KEYS", "").split(","),
+    )
+    if k.strip()
+]
 
 # جلسة HTTP دائمة لتقليل زمن الاتصال في كل طلب
 HTTP = requests.Session()
@@ -82,7 +95,8 @@ PROMPT = """أنت مساعد ذكي يمني يتحكم بويندوز 10 مر�
 مهم جداً:
 1. افهم جميع اللهجات العربية بطلاقة (اليمنية مثل: أشتي/ذلحين/دحين/فك/بطل/كنسل، الخليجية مثل: أبي/أبغى/الحين، المصرية مثل: عايز/دلوقتي/شغل، الشامية مثل: بدي/هلق/افتحلي، العراقية مثل: أريد/هسه، المغاربية والفصحى).
 2. اجعل قيمة "reply" دائماً قصيرة وطبيعية وبلهجة يمنية بيضاء لطيفة ومفهومة (مثل: "تمام دحين بأفتح لك المتصفح"، "أبشر خلصت نقلت الملف"، "خلاص رجّعت كل شي زي ما كان").
-3. لا تستخدم CMD إطلاقاً للأوامر المتعلقة بالنوافذ المفتوحة أو تحديد/نسخ النصوص أو الضغط على أزرار الشاشة. استخدم إجراءات GUI المرئية أدناه!
+3. اعتمد بالكامل على سجل المحادثة السابق (الرسائل ونتائج التنفيذ) مثل شات جي بي تي؛ لا تطلب من المستخدم إعادة الشرح، وافهم الإشارات مثل "هذا/هاذي/كمل/أصلحه/جرب الثاني/رجعه/ماذا ظهر" مباشرة من السياق السابق.
+4. لا تستخدم CMD إطلاقاً للأوامر المتعلقة بالنوافذ المفتوحة أو تحديد/نسخ النصوص أو الضغط على أزرار الشاشة. استخدم إجراءات GUI المرئية أدناه!
 رد بكائن JSON فقط دون أي نص آخر:
 {
   "action": "open|url|search|cmd|script|custom|move|copy|rename|mkdir|delete|write_file|undo|focus_window|copy_line|copy_all|gui_steps|look_screen|chat",
@@ -138,6 +152,50 @@ def save(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+_raw_mem = load(CHAT_FILE, [])
+chat_memory = [
+    {"role": m["role"], "content": str(m["content"])}
+    for m in (_raw_mem if isinstance(_raw_mem, list) else [])
+    if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+][-MEMORY_MAX_STORED:]
+chat_memory_lock = threading.Lock()
+
+
+def remember_turn(role, content):
+    """يحفظ رسائل المحادثة ونتائج التنفيذ في ذاكرة دائمة تشبه ChatGPT"""
+    txt = str(content or "").strip()
+    if not txt or role not in ("user", "assistant"):
+        return
+    txt = txt[:650]
+    with chat_memory_lock:
+        # تجنب تكرار نفس النتيجة المتتالية
+        if chat_memory and chat_memory[-1]["role"] == role and chat_memory[-1]["content"] == txt:
+            return
+        chat_memory.append({"role": role, "content": txt})
+        if len(chat_memory) > MEMORY_MAX_STORED:
+            del chat_memory[:-MEMORY_MAX_STORED]
+        try:
+            save(CHAT_FILE, chat_memory)
+        except OSError:
+            pass
+
+
+def get_memory_snapshot(limit=MEMORY_SEND_COUNT):
+    with chat_memory_lock:
+        return [dict(m) for m in chat_memory[-limit:]]
+
+
+def clear_chat_memory():
+    with chat_memory_lock:
+        chat_memory.clear()
+        try:
+            save(CHAT_FILE, [])
+        except OSError:
+            pass
+    log("🧹 بدأت محادثة جديدة — تم مسح ذاكرة السياق السابقة.", "info")
+    speak_async("تمام، بدأنا محادثة جديدة ونسيت الكلام اللي قبل.")
+
+
 DEFAULTS = {
     "وصل الهاتف": "@phone",
     "افتح المتصفح": 'start "" https://www.google.com',
@@ -180,79 +238,225 @@ tts_lock = threading.Lock()
 tts_speaking = False
 tts_btn = None
 gender_btn = None
+_last_ai_reply_ts = 0.0
+_tts_warned_edge = False
+_tts_warned_sapi = False
 
 
 def clean_speech_text(text):
     """ينظف الرموز والمسارات الطويلة قبل قراءتها صوتياً"""
     t = str(text or "")
-    t = re.sub(r"[✔✖↩🎤📱💻📋📎🖼🎬🎵📄👁⚡●▮]+", " ", t)
+    t = re.sub(r"^\s*(?:المساعد|الرد)\s*:\s*", "", t)
+    t = re.sub(r"[✔✖↩🎤📱💻📋📎🖼🎬🎵📄👁⚡●▮⚠🔊🔇👨👩]+", " ", t)
     t = re.sub(r"https?://\S+", "الرابط", t)
     t = re.sub(r"[A-Za-z]:\\[^\s]+", "الملف", t)
     t = re.sub(r"\s+", " ", t).strip()
-    return t[:220]
+    return t[:420]
+
+
+def _get_short_path_windows(path):
+    """يحوّل المسار إلى صيغة 8.3 القصيرة ASCII لتفادي فشل winmm مع المسارات العربية"""
+    if os.name != "nt":
+        return path
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        res = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+        if res > 0 and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def _play_mp3_mediaplayer(path):
+    """بديل موثوق لتشغيل MP3 على ويندوز عبر PresentationCore MediaPlayer"""
+    safe_path = path.replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName PresentationCore; "
+        "$p = New-Object System.Windows.Media.MediaPlayer; "
+        f"$p.Open([Uri]'{safe_path}'); "
+        "$t = 0; while (-not $p.NaturalDuration.HasTimeSpan -and $t -lt 30) { Start-Sleep -Milliseconds 100; $t++ }; "
+        "$p.Play(); "
+        "if ($p.NaturalDuration.HasTimeSpan) { "
+        "$ms = [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 250; "
+        "if ($ms -gt 30000) { $ms = 30000 }; "
+        "Start-Sleep -Milliseconds $ms "
+        "} else { Start-Sleep -Seconds 3 }; "
+        "$p.Close()"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=35,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(err or f"MediaPlayer exit {proc.returncode}")
 
 
 def _play_mp3_windows(path):
-    """يشغّل ملف MP3 على ويندوز باستخدام winmm.dll المدمجة دون أي مكتبة إضافية"""
+    """يشغّل ملف MP3 على ويندوز عبر winmm.dll مع بديل تلقائي MediaPlayer إذا تعذر winmm"""
     winmm = ctypes.windll.winmm
-    alias = f"eslamai_{int(time.time() * 1000)}"
-    winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
-    winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
-    winmm.mciSendStringW(f"close {alias}", None, 0, None)
+    short_path = _get_short_path_windows(path)
+    alias = f"eslamai_{os.getpid()}_{int(time.time() * 1000)}"
+    rc_open = winmm.mciSendStringW(f'open "{short_path}" type mpegvideo alias {alias}', None, 0, None)
+    if rc_open != 0:
+        return _play_mp3_mediaplayer(path)
+    try:
+        rc_play = winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+        if rc_play != 0:
+            winmm.mciSendStringW(f"close {alias}", None, 0, None)
+            return _play_mp3_mediaplayer(path)
+    finally:
+        winmm.mciSendStringW(f"close {alias}", None, 0, None)
 
 
 def _speak_sapi_fallback(text, gender):
-    """بديل فوري عبر Windows SAPI إذا انقطع الإنترنت أو لم يُثبّت edge-tts"""
+    """بديل Windows SAPI — يختار صوتاً عربياً فعلياً فقط حتى لا يصمت مع الأصوات الإنجليزية"""
+    global _tts_warned_sapi
     if os.name != "nt":
-        return
+        return False
     hint = "Female" if gender == "female" else "Male"
     safe = text.replace("'", "''")
     ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$s.SelectVoiceByHints('{hint}'); "
-        f"$s.Speak('{safe}')"
+        "$ar = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'ar*' }; "
+        "if (-not $ar) { Write-Output 'NO_AR_VOICE'; exit 2 }; "
+        f"$pick = $ar | Where-Object {{ $_.VoiceInfo.Gender -eq '{hint}' }} | Select-Object -First 1; "
+        "if (-not $pick) { $pick = $ar | Select-Object -First 1 }; "
+        "$s.SelectVoice($pick.VoiceInfo.Name); "
+        f"$s.Speak('{safe}'); "
+        "Write-Output 'OK'"
     )
-    subprocess.run(
+    proc = subprocess.run(
         ["powershell", "-NoProfile", "-Command", ps],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        timeout=20,
+        timeout=25,
     )
+    out = proc.stdout.decode("utf-8", errors="ignore").strip()
+    if proc.returncode == 0 and "OK" in out:
+        return True
+    if not _tts_warned_sapi:
+        _tts_warned_sapi = True
+        root.after(
+            0,
+            log,
+            f'⚠ لا يوجد صوت عربي مثبت في ويندوز — اضغط زر «📥 تثبيت الصوت» أو شغّل: "{sys.executable}" -m pip install edge-tts',
+            "info",
+        )
+    return False
 
 
-def speak_async(text, force=False):
+def _try_load_edge_tts():
+    """يعيد محاولة تحميل edge-tts تلقائياً دون الحاجة لإعادة تشغيل السكربت"""
+    global edge_tts, HAS_EDGE_TTS
+    if HAS_EDGE_TTS and edge_tts is not None:
+        return True
+    try:
+        importlib.invalidate_caches()
+        mod = importlib.import_module("edge_tts")
+        edge_tts = mod
+        HAS_EDGE_TTS = True
+        return True
+    except Exception:
+        return False
+
+
+def install_edge_tts_now():
+    """يثبّت edge-tts داخل نفس نسخة بايثون الحالية تماماً ثم يفعّل الصوت فوراً"""
+    if _try_load_edge_tts():
+        log("✔ مكتبة edge-tts مثبتة وجاهزة بالفعل!", "ok")
+        test_tts()
+        return
+
+    log(f'⏳ جار تثبيت edge-tts داخل نسخة بايثون الحالية ({sys.executable})…', "info")
+    status("جار تثبيت الصوت اليمني…", YELLOW)
+
+    def work():
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "edge-tts"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=180,
+            )
+            out = proc.stdout.decode("utf-8", errors="ignore").strip()
+            if proc.returncode == 0 and _try_load_edge_tts():
+                def done():
+                    log("✔ تم تثبيت edge-tts وتفعيل الصوت اليمني الطبيعي بنجاح!", "ok")
+                    status("الصوت اليمني جاهز", GREEN)
+                    if install_tts_btn is not None:
+                        install_tts_btn.pack_forget()
+                    speak_async("أبشر، تم تثبيت الصوت اليمني وصرت جاهز للرد عليك.", force=True)
+                root.after(0, done)
+            else:
+                tail = "\n".join(out.splitlines()[-4:]) if out else f"رمز الخطأ {proc.returncode}"
+                root.after(0, fail, f"تعذر تثبيت edge-tts: {tail}")
+        except Exception as e:
+            root.after(0, fail, f"تعذر تثبيت edge-tts: {e}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+install_tts_btn = None
+
+
+def speak_async(text, force=False, is_ai_reply=False):
     """ينطق الرد باللهجة اليمنية (ذكر: صالح ar-YE-SalehNeural / أنثى: مريم ar-YE-MaryamNeural)"""
+    global _last_ai_reply_ts
     if not force and not config.get("tts_enabled", True):
         return
     msg = clean_speech_text(text)
     if not msg:
         return
+    if is_ai_reply:
+        _last_ai_reply_ts = time.time()
 
     def work():
-        global tts_speaking
+        global tts_speaking, _tts_warned_edge
         with tts_lock:
             tts_speaking = True
             gender = config.get("tts_gender", "male")
             voice = YEMENI_VOICES.get(gender, YEMENI_VOICES["male"])
             tmp_mp3 = None
             try:
-                if HAS_EDGE_TTS and os.name == "nt":
-                    fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3", prefix="ye_tts_")
-                    os.close(fd)
+                if _try_load_edge_tts() and os.name == "nt":
+                    tmp_mp3 = os.path.join(
+                        tempfile.gettempdir(),
+                        f"eslamai_tts_{os.getpid()}_{int(time.time() * 1000)}.mp3",
+                    )
+
                     async def _synth():
                         comm = edge_tts.Communicate(msg, voice=voice, rate="+4%")
                         await comm.save(tmp_mp3)
+
                     asyncio.run(_synth())
+                    if not os.path.isfile(tmp_mp3) or os.path.getsize(tmp_mp3) == 0:
+                        raise RuntimeError("ملف الصوت الناتج فارغ")
                     _play_mp3_windows(tmp_mp3)
                 else:
+                    if not HAS_EDGE_TTS and not _tts_warned_edge:
+                        _tts_warned_edge = True
+                        root.after(
+                            0,
+                            log,
+                            f'⚠ مكتبة edge-tts غير مثبتة في هذه النسخة من بايثون — اضغط زر «📥 تثبيت الصوت» بالأعلى أو نفّذ: "{sys.executable}" -m pip install edge-tts',
+                            "info",
+                        )
                     _speak_sapi_fallback(msg, gender)
-            except Exception:
+            except Exception as e:
+                root.after(0, log, f"⚠ تعذر تشغيل الصوت اليمني ({e}) — جار تجربة البديل…", "info")
                 try:
                     _speak_sapi_fallback(msg, gender)
-                except Exception:
-                    pass
+                except Exception as e2:
+                    root.after(0, log, f"⚠ تعذر تشغيل الصوت البديل: {e2}", "info")
             finally:
                 if tmp_mp3 and os.path.exists(tmp_mp3):
                     try:
@@ -260,7 +464,7 @@ def speak_async(text, force=False):
                     except OSError:
                         pass
                 # مهلة صغيرة حتى لا يلتقط المايك صدى آخر كلمة
-                time.sleep(0.3)
+                time.sleep(0.35)
                 tts_speaking = False
 
     threading.Thread(target=work, daemon=True).start()
@@ -288,6 +492,21 @@ def toggle_tts_gender():
     else:
         log("👨 تم اختيار الصوت اليمني الذكوري (صالح)", "ok")
         speak_async("حياك الله، أنا صالح. دحين بأرد عليك بصوت يمني.", force=True)
+
+
+def test_tts():
+    _try_load_edge_tts()
+    fem = config.get("tts_gender", "male") == "female"
+    engine = "edge-tts (يمني عصبي)" if HAS_EDGE_TTS else "Windows SAPI البديل"
+    log(f"🔊 اختبار الصوت ({'مريم' if fem else 'صالح'}) عبر: {engine}", "info")
+    if HAS_EDGE_TTS and install_tts_btn is not None:
+        install_tts_btn.pack_forget()
+    msg = (
+        "حياك الله، أنا مريم وصوتي شغّال تمام."
+        if fem
+        else "حياك الله، أنا صالح وصوتي شغّال تمام."
+    )
+    speak_async(msg, force=True)
 
 
 def set_stt_dialect(label):
@@ -686,8 +905,10 @@ def gui_copy_all(window_query="المفكرة"):
 
 def run_gui_steps(steps, reply=""):
     """ينفذ سلسلة حركات ماوس/كيبورد مرئية أمام المستخدم دون فتح CMD"""
-    if reply:
+    has_reply = bool(str(reply or "").strip())
+    if has_reply:
         log("المساعد: " + str(reply))
+        speak_async(reply, is_ai_reply=True)
 
     def work():
         try:
@@ -717,29 +938,168 @@ def run_gui_steps(steps, reply=""):
                 elif op == "wait":
                     time.sleep(min(3.0, max(0.05, float(st.get("sec", 0.25)))))
                 time.sleep(0.06)
-            root.after(0, ok, "تم تنفيذ الحركة المرئية على الشاشة")
+            root.after(0, lambda: ok("تم تنفيذ الحركة المرئية على الشاشة", speak=not has_reply))
         except Exception as e:
             root.after(0, fail, f"تعذر تنفيذ الحركة المرئية: {e}")
 
     threading.Thread(target=work, daemon=True).start()
 
 
-def capture_screen_jpeg_b64(max_width=1280, quality=72):
-    """يلتقط صورة الشاشة الحالية ويضغطها لإرسال سريع لنموذج الرؤية"""
-    img = None
-    if HAS_PIL:
-        img = ImageGrab.grab()
-    elif HAS_PYAUTOGUI:
-        img = pyautogui.screenshot()
+def _png_chunk(tag, data):
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def _encode_bgra_to_png_b64(bgra, width, height, max_width=1280):
+    """يحوّل مصفوفة BGRA الخام إلى PNG مضغوطة Base64 باستخدام مكتبات بايثون القياسية فقط"""
+    if width > max_width:
+        out_w = int(max_width)
+        out_h = max(1, int(height * (out_w / float(width))))
     else:
-        raise RuntimeError("ثبّت pillow أو pyautogui لتفعيل النظر إلى الشاشة: pip install pillow pyautogui")
-    if img.width > max_width:
-        ratio = max_width / float(img.width)
-        img = img.resize((max_width, int(img.height * ratio)))
-    img = img.convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+        out_w, out_h = int(width), int(height)
+
+    x_map = [((x * width) // out_w) * 4 for x in range(out_w)]
+    stride = width * 4
+    raw = bytearray()
+    for y in range(out_h):
+        src_y = (y * height) // out_h
+        row_start = src_y * stride
+        raw.append(0)  # PNG filter type: None
+        if out_w == width:
+            row = bgra[row_start:row_start + stride]
+            rgb = bytearray(out_w * 3)
+            rgb[0::3] = row[2::4]
+            rgb[1::3] = row[1::4]
+            rgb[2::3] = row[0::4]
+            raw.extend(rgb)
+        else:
+            for ox in x_map:
+                idx = row_start + ox
+                raw.append(bgra[idx + 2])  # R
+                raw.append(bgra[idx + 1])  # G
+                raw.append(bgra[idx])      # B
+
+    ihdr = struct.pack(">IIBBBBB", out_w, out_h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=4)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
+def _capture_screen_windows_gdi(max_width=1280):
+    """يلتقط الشاشة مباشرة عبر Win32 GDI (ctypes) بدون PowerShell أو Pillow أو أي حظر من مضاد الفيروسات"""
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", ctypes.c_uint32),
+            ("biWidth", ctypes.c_int32),
+            ("biHeight", ctypes.c_int32),
+            ("biPlanes", ctypes.c_uint16),
+            ("biBitCount", ctypes.c_uint16),
+            ("biCompression", ctypes.c_uint32),
+            ("biSizeImage", ctypes.c_uint32),
+            ("biXPelsPerMeter", ctypes.c_int32),
+            ("biYPelsPerMeter", ctypes.c_int32),
+            ("biClrUsed", ctypes.c_uint32),
+            ("biClrImportant", ctypes.c_uint32),
+        ]
+
+    # تحديد أنواع المؤشرات بدقة لتجنب قطع العناوين على ويندوز 64-بت
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.BitBlt.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint32,
+    ]
+    gdi32.BitBlt.restype = ctypes.c_int
+    gdi32.GetDIBits.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+
+    width = int(user32.GetSystemMetrics(0))
+    height = int(user32.GetSystemMetrics(1))
+    if width <= 0 or height <= 0:
+        raise RuntimeError("تعذر قراءة أبعاد الشاشة")
+
+    src_dc = user32.GetDC(None)
+    if not src_dc:
+        raise RuntimeError("تعذر الوصول إلى سطح الشاشة (GetDC)")
+    mem_dc = None
+    bmp = None
+    old_obj = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(src_dc)
+        bmp = gdi32.CreateCompatibleBitmap(src_dc, width, height)
+        if not mem_dc or not bmp:
+            raise RuntimeError("تعذر إنشاء صورة الشاشة في الذاكرة")
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+        srccopy = 0x00CC0020
+        captureblt = 0x40000000
+        if not gdi32.BitBlt(mem_dc, 0, 0, width, height, src_dc, 0, 0, srccopy | captureblt):
+            if not gdi32.BitBlt(mem_dc, 0, 0, width, height, src_dc, 0, 0, srccopy):
+                raise RuntimeError("فشل نسخ صورة الشاشة (BitBlt)")
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = width
+        bmi.biHeight = -height  # ترتيب الصفوف من الأعلى للأسفل
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+
+        buf_size = width * height * 4
+        buf = (ctypes.c_ubyte * buf_size)()
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, height, buf, ctypes.byref(bmi), 0)
+        if lines != height:
+            raise RuntimeError("فشل قراءة بكسلات الشاشة (GetDIBits)")
+
+        return _encode_bgra_to_png_b64(bytes(buf), width, height, max_width=max_width)
+    finally:
+        if old_obj and mem_dc:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, src_dc)
+
+
+def capture_screen_jpeg_b64(max_width=1280, quality=72):
+    """يلتقط صورة الشاشة الحالية ويضغطها دون PowerShell أو pyscreeze أو تعارض Pillow"""
+    if HAS_PIL:
+        try:
+            img = ImageGrab.grab()
+            if img.width > max_width:
+                ratio = max_width / float(img.width)
+                img = img.resize((max_width, int(img.height * ratio)))
+            img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            if os.name != "nt":
+                raise
+    if os.name == "nt":
+        return _capture_screen_windows_gdi(max_width=max_width)
+    raise RuntimeError("تعذر التقاط الشاشة على هذا النظام؛ ثبّت مكتبة pillow.")
 
 
 def parse_local_gui_command(text):
@@ -1400,14 +1760,22 @@ def get_cached_models(headers, key, vision=False):
 
 
 def all_keys():
-    own = [config.get("api_key", "").strip()] + ENV_KEYS
+    cfg_single = str(config.get("api_key", "") or "").strip()
+    cfg_list = config.get("api_keys", [])
+    if isinstance(cfg_list, str):
+        cfg_multi = [k.strip() for k in re.split(r"[,;\s]+", cfg_list) if k.strip()]
+    elif isinstance(cfg_list, list):
+        cfg_multi = [str(k).strip() for k in cfg_list if str(k).strip()]
+    else:
+        cfg_multi = []
+    own = cfg_multi + ([cfg_single] if cfg_single else []) + ENV_KEYS
     return list(dict.fromkeys(k for k in own if k))
 
 
 def ask_ai(text, image_b64=None):
     keys = all_keys()
     if not keys:
-        raise RuntimeError("أضف api_key في config.json أو متغير البيئة UNOROUTER_API_KEY")
+        raise RuntimeError('أضف مفاتيحك في config.json تحت "api_keys": [...] أو "api_key"، أو عبر UNOROUTER_API_KEY')
     if config.get("key_index", 0) < len(keys):
         keys.insert(0, keys.pop(config.get("key_index", 0)))
 
@@ -1428,20 +1796,26 @@ def ask_ai(text, image_b64=None):
             models.remove(preferred)
             models.insert(0, preferred)
 
+        recent_turns = get_memory_snapshot()
+        user_label = f"{text} [مرفق صورة الشاشة]" if is_vision else text
+
         if is_vision:
+            img_mime = "image/png" if image_b64.startswith("iVBORw0KGgo") else "image/jpeg"
             messages = [
                 {"role": "system", "content": VISION_PROMPT + "\n" + context()},
+                *recent_turns[-12:],
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": text},
-                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+                        {"type": "image_url", "image_url": {"url": f"data:{img_mime};base64," + image_b64}},
                     ],
                 },
             ]
         else:
             messages = [
                 {"role": "system", "content": PROMPT + "، ".join(commands) + context()},
+                *recent_turns,
                 {"role": "user", "content": text},
             ]
 
@@ -1462,6 +1836,15 @@ def ask_ai(text, image_b64=None):
                 config[model_cfg_key] = model
                 config["key_index"] = all_keys().index(key)
                 save(CFG, config)
+                remember_turn("user", user_label)
+                ai_summary = str(data.get("reply", "")).strip()
+                act = str(data.get("action", "")).strip()
+                val = str(data.get("value", "")).strip()
+                if act and act != "chat":
+                    extra = f" [نفّذت: {act}" + (f" -> {val[:140]}" if val else "") + "]"
+                    ai_summary = (ai_summary + extra).strip()
+                if ai_summary:
+                    remember_turn("assistant", ai_summary)
                 return data
             except Exception as e:
                 error = f"{model}: {e}"
@@ -1516,15 +1899,18 @@ def status(text, color):
     state.config(text="● " + text, fg=color)
 
 
-def ok(msg):
+def ok(msg, speak=True):
     log("✔ " + msg, "ok")
     status("تم التنفيذ", GREEN)
-    speak_async(yemeni_done_from_msg(msg))
+    remember_turn("assistant", f"[نتيجة التنفيذ]: ✔ {msg}")
+    if speak and (time.time() - _last_ai_reply_ts) > 2.5:
+        speak_async(yemeni_done_from_msg(msg))
 
 
 def fail(msg):
     log("✖ " + msg, "bad")
     status("فشل", RED)
+    remember_turn("assistant", f"[نتيجة التنفيذ]: ✖ {msg}")
     speak_async("معليش، ما قدرت أنفذ الطلب. " + clean_speech_text(msg))
 
 
@@ -1589,8 +1975,10 @@ def execute(data):
     value = str(data.get("value", "")).strip()
     dest = str(data.get("dest", "")).strip()
     content = data.get("content", "")
-    if data.get("reply") and action != "gui_steps":
-        log("المساعد: " + str(data.get("reply")))
+    reply = str(data.get("reply", "")).strip()
+    if reply and action != "gui_steps":
+        log("المساعد: " + reply)
+        speak_async(reply, is_ai_reply=True)
     try:
         if action == "undo":
             undo_last()
@@ -1679,8 +2067,13 @@ def handle(text, spoken=False):
             toggle_tts_gender()
         return
 
+    if re.search(r"(?:محادثه جديده|امسح الذاكره|انسي المحادثه|انسى المحادثه|ابدا من جديد)", t_norm):
+        clear_chat_memory()
+        return
+
     # 1. التراجع الفوري
     if is_undo_request(text):
+        remember_turn("user", text)
         speak_async(yemeni_start("undo"))
         return undo_last()
 
@@ -1716,6 +2109,7 @@ def handle(text, spoken=False):
     # 3. تنفيذ فوري للأوامر المحفوظة (مثل: افتح المتصفح) مع رد صوتي يمني قبل وبعد
     for name, command in commands.items():
         if norm(name) == wanted:
+            remember_turn("user", text)
             speak_async(yemeni_start("open", name.replace("افتح ", "")))
             return shell(command, name)
 
@@ -1729,11 +2123,6 @@ def handle(text, spoken=False):
     def work():
         try:
             data = ask_ai(text)
-            reply = str(data.get("reply", "")).strip()
-            if reply and data.get("action") != "chat":
-                speak_async(reply)
-            elif reply:
-                speak_async(reply)
             root.after(0, execute, data)
         except Exception as e:
             root.after(0, fail, f"تعذر الاتصال بالذكاء الاصطناعي: {e}")
@@ -1801,13 +2190,16 @@ def test_ai():
 # ============================================================
 
 def record(stream, limit=None):
+    """يسجل كلامك وينتظر حتى تنهي جملتك طبيعياً (~1.9 ثانية صمت) بدون قطع الكلام في المنتصف"""
     frames, silent, spoke, peak, noise, count = [], 0, False, 0, [], 0
     while listening or limit:
+        if not limit and tts_speaking:
+            break
         chunk = bytes(stream.read(1600)[0])
         samples = memoryview(chunk).cast("h")
         level = sum(map(abs, samples)) // len(samples)
         peak, count = max(peak, level), count + 1
-        if len(noise) < 5:
+        if len(noise) < 6:
             noise.append(level)
         threshold = max(60, min(noise) * 2.3)
         loud = level > threshold
@@ -1817,10 +2209,11 @@ def record(stream, limit=None):
         silent = 0 if loud else silent + 1
         frames.append(chunk)
         if not spoke:
-            frames = frames[-5:]
+            frames = frames[-6:]
         if limit and count >= limit:
             break
-        if not limit and spoke and (silent > 6 or len(frames) > 150):
+        # كل إطار = 0.1 ثانية، لذلك 18 إطار صمت ≈ 1.9 ثانية انتظار طبيعي بعد نهاية الكلام
+        if not limit and spoke and (silent > 18 or len(frames) > 300):
             break
     return b"".join(frames), peak
 
@@ -2059,9 +2452,15 @@ def client(conn):
             ))
             for _ in range(60):
                 time.sleep(0.25)
-                if any(l.startswith(("✔", "✖", "المساعد")) for l in history[start:]):
+                if any(l.startswith(("✔", "✖", "المساعد:")) for l in history[start:]):
                     break
-            answer = "\n".join(history[start:]) or "وصل الأمر"
+            new_lines = history[start:]
+            ai_lines = [l.split(":", 1)[1].strip() for l in new_lines if l.startswith("المساعد:")]
+            if ai_lines:
+                answer = "\n".join(ai_lines)
+            else:
+                res_lines = [l for l in new_lines if l.startswith(("✔", "✖"))]
+                answer = "\n".join(res_lines) if res_lines else ("\n".join(new_lines) or "وصل الأمر")
             conn.sendall(answer.encode("utf-8"))
         except (OSError, ValueError, AttributeError, json.JSONDecodeError) as e:
             try:
@@ -2103,7 +2502,10 @@ def start_servers():
             log(f"✖ {kind}: {e}", "bad")
     ips = socket.gethostbyname_ex(socket.gethostname())[2]
     log(f"IP الكمبيوتر: {' أو '.join(ips)} | الرمز السري: {config['pin']}")
-    log(f"التحكم المرئي بالماوس: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes (البديل المدمج)'} | رؤية الشاشة: {'مفعلة' if (HAS_PIL or HAS_PYAUTOGUI) else 'تحتاج pillow'}")
+    screen_mode = "مفعلة (Pillow)" if HAS_PIL else ("مفعلة (Win32 GDI بدون PowerShell)" if os.name == "nt" else "تحتاج pillow")
+    tts_mode = "edge-tts (يمني عصبي)" if HAS_EDGE_TTS else "غير مثبتة — اضغط زر «📥 تثبيت الصوت»"
+    log(f"التحكم المرئي بالماوس: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes (البديل المدمج)'} | رؤية الشاشة: {screen_mode}")
+    log(f"المجيب الصوتي: {tts_mode}")
 
 
 # ============================================================
@@ -2148,6 +2550,11 @@ tts_btn = button(voice_bar, "🔊 الصوت: مفعّل", toggle_tts, "#059669"
 tts_btn.pack(side="right", padx=(6, 0))
 gender_btn = button(voice_bar, "👨 ذكر (صالح)", toggle_tts_gender, "#2563eb")
 gender_btn.pack(side="right", padx=(6, 0))
+button(voice_bar, "🔊 اختبار", test_tts, "#0f766e").pack(side="right", padx=(6, 0))
+button(voice_bar, "🧹 محادثة جديدة", clear_chat_memory, "#475569").pack(side="right", padx=(6, 0))
+install_tts_btn = button(voice_bar, "📥 تثبيت الصوت", install_edge_tts_now, "#d97706")
+if not HAS_EDGE_TTS:
+    install_tts_btn.pack(side="right", padx=(6, 0))
 tk.Label(voice_bar, text="لهجة الاستماع:", bg="#131e33", fg="#cbd5e1", font=("Segoe UI", 10)).pack(side="left", padx=(6, 4))
 current_label = next((k for k, v in DIALECTS.items() if v == config.get("stt_dialect", "ar-YE")), "يمني (ar-YE)")
 dialect_var = tk.StringVar(value=current_label)
