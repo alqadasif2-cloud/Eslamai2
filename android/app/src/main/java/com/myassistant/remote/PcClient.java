@@ -16,9 +16,16 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class PcClient {
     private static final int CHUNK_SIZE = 65536;
+    private static final int UDP_INPUT_PORT = 5052;
+    private static final ExecutorService INPUT_EXEC = Executors.newSingleThreadExecutor();
+    private static volatile DatagramSocket inputUdpSocket;
+    private static volatile String cachedUdpHost = "";
+    private static volatile InetAddress cachedUdpAddr;
 
     private PcClient() {}
 
@@ -60,6 +67,89 @@ public final class PcClient {
             return answer.getAddress().getHostAddress();
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    private static void sendInputAsync(SharedPreferences prefs, JSONObject payload) {
+        final String host = prefs.getString("ip", "").trim();
+        final String pin = prefs.getString("pin", "").trim();
+        final boolean bt = prefs.getBoolean("bt", false);
+        if (pin.isEmpty()) return;
+
+        INPUT_EXEC.execute(() -> {
+            try {
+                payload.put("pin", pin);
+                if (bt) {
+                    payload.put("type", "input_event");
+                    try (Conn conn = openConn(prefs, host, true, 4000)) {
+                        writeJsonLine(conn.out, payload);
+                    }
+                    return;
+                }
+                if (host.isEmpty()) return;
+                if (!host.equals(cachedUdpHost) || cachedUdpAddr == null) {
+                    cachedUdpAddr = InetAddress.getByName(host);
+                    cachedUdpHost = host;
+                }
+                if (inputUdpSocket == null || inputUdpSocket.isClosed()) {
+                    inputUdpSocket = new DatagramSocket();
+                }
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                inputUdpSocket.send(new DatagramPacket(bytes, bytes.length, cachedUdpAddr, UDP_INPUT_PORT));
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    public static void sendMouseMove(SharedPreferences prefs, int dx, int dy) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ev", "move");
+            obj.put("dx", dx);
+            obj.put("dy", dy);
+            sendInputAsync(prefs, obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void sendMouseClick(SharedPreferences prefs, String btn) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ev", "click");
+            obj.put("btn", btn);
+            sendInputAsync(prefs, obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void sendMouseScroll(SharedPreferences prefs, int dy) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ev", "scroll");
+            obj.put("dy", dy);
+            sendInputAsync(prefs, obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void sendRemoteText(SharedPreferences prefs, String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ev", "text");
+            obj.put("text", text);
+            sendInputAsync(prefs, obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void sendRemoteKey(SharedPreferences prefs, String key) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ev", "key");
+            obj.put("key", key);
+            sendInputAsync(prefs, obj);
+        } catch (Exception ignored) {
         }
     }
 

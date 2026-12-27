@@ -2439,6 +2439,10 @@ def client(conn):
                         conn.sendall(chunk)
                 return
 
+            if req_type == "input_event":
+                ok_ev = handle_remote_input(msg)
+                return send_json(conn, {"ok": bool(ok_ev)})
+
             if msg.get("text") == "__ping__":
                 conn.sendall(b"OK")
                 return
@@ -2469,6 +2473,151 @@ def client(conn):
                 pass
 
 
+def _type_unicode_sendinput(text):
+    """يكتب النص العربي أو الإنجليزي مباشرة عبر Win32 SendInput بدون المساس بالحافظة"""
+    if os.name != "nt" or not text:
+        return
+    u32 = ctypes.windll.user32
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_uint16),
+            ("wScan", ctypes.c_uint16),
+            ("dwFlags", ctypes.c_uint32),
+            ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_ubyte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint32), ("u", _INPUTUNION)]
+
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_UNICODE = 0x0004
+    KEYEVENTF_KEYUP = 0x0002
+
+    # تحويل النص إلى وحدات UTF-16 لدعم العربية والرموز التعبيرية
+    utf16 = str(text).encode("utf-16-le")
+    units = [int.from_bytes(utf16[i:i + 2], "little") for i in range(0, len(utf16), 2)]
+    events = []
+    for code_unit in units:
+        if code_unit == 0x000D:
+            continue
+        if code_unit == 0x000A:
+            # Enter
+            for flags in (0, KEYEVENTF_KEYUP):
+                inp = INPUT()
+                inp.type = INPUT_KEYBOARD
+                inp.u.ki = KEYBDINPUT(0x0D, 0, flags, 0, 0)
+                events.append(inp)
+            continue
+        for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
+            inp = INPUT()
+            inp.type = INPUT_KEYBOARD
+            inp.u.ki = KEYBDINPUT(0, code_unit, flags, 0, 0)
+            events.append(inp)
+    if events:
+        arr = (INPUT * len(events))(*events)
+        u32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+
+
+_REMOTE_VK = {
+    "enter": 0x0D,
+    "return": 0x0D,
+    "backspace": 0x08,
+    "tab": 0x09,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "delete": 0x2E,
+}
+
+
+def handle_remote_input(msg):
+    """يعالج أوامر الماوس العائم والعجلة والكلك والكيبورد القادمة من الهاتف بزمن استجابة شبه صفري"""
+    if os.name != "nt":
+        return False
+    ev = str(msg.get("ev", "")).lower()
+    u = ctypes.windll.user32
+    try:
+        if ev == "move":
+            dx = max(-250, min(250, int(round(float(msg.get("dx", 0))))))
+            dy = max(-250, min(250, int(round(float(msg.get("dy", 0))))))
+            if dx or dy:
+                u.mouse_event(0x0001, dx, dy, 0, 0)  # MOUSEEVENTF_MOVE
+            return True
+        if ev == "click":
+            btn = str(msg.get("btn", "left")).lower()
+            if btn == "right":
+                u.mouse_event(0x0008, 0, 0, 0, 0)
+                time.sleep(0.015)
+                u.mouse_event(0x0010, 0, 0, 0, 0)
+            elif btn == "double":
+                for _ in range(2):
+                    u.mouse_event(0x0002, 0, 0, 0, 0)
+                    time.sleep(0.015)
+                    u.mouse_event(0x0004, 0, 0, 0, 0)
+                    time.sleep(0.04)
+            elif btn == "middle":
+                u.mouse_event(0x0020, 0, 0, 0, 0)
+                time.sleep(0.015)
+                u.mouse_event(0x0040, 0, 0, 0, 0)
+            else:
+                u.mouse_event(0x0002, 0, 0, 0, 0)
+                time.sleep(0.015)
+                u.mouse_event(0x0004, 0, 0, 0, 0)
+            return True
+        if ev == "scroll":
+            dy = max(-600, min(600, int(round(float(msg.get("dy", 0))))))
+            if dy:
+                u.mouse_event(0x0800, 0, 0, dy, 0)  # MOUSEEVENTF_WHEEL
+            return True
+        if ev == "text":
+            txt = str(msg.get("text", ""))
+            if txt:
+                _type_unicode_sendinput(txt)
+            return True
+        if ev == "key":
+            k = str(msg.get("key", "")).lower()
+            vk = _REMOTE_VK.get(k)
+            if vk:
+                u.keybd_event(vk, 0, 0, 0)
+                time.sleep(0.015)
+                u.keybd_event(vk, 0, 0x0002, 0)
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def remote_input_udp_server():
+    """خادم UDP سريع على المنفذ 5052 لتحريك الماوس والعجلة والكيبورد من الهاتف بلا تأخير"""
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        udp.bind(("0.0.0.0", 5052))
+        while True:
+            raw, _ = udp.recvfrom(4096)
+            if failed["count"] >= 5:
+                continue
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+                if str(msg.get("pin")) != config.get("pin"):
+                    failed["count"] += 1
+                    continue
+                handle_remote_input(msg)
+            except (ValueError, UnicodeDecodeError, TypeError):
+                continue
+    except OSError:
+        pass
+
+
 def discovery():
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -2484,6 +2633,7 @@ def discovery():
 def start_servers():
     os.makedirs(SHARED_DIR, exist_ok=True)
     threading.Thread(target=discovery, daemon=True).start()
+    threading.Thread(target=remote_input_udp_server, daemon=True).start()
     if "pin" not in config:
         config["pin"] = f"{secrets.randbelow(10**6):06d}"
         save(CFG, config)
@@ -2506,6 +2656,7 @@ def start_servers():
     tts_mode = "edge-tts (يمني عصبي)" if HAS_EDGE_TTS else "غير مثبتة — اضغط زر «📥 تثبيت الصوت»"
     log(f"التحكم المرئي بالماوس: {'pyautogui' if HAS_PYAUTOGUI else 'ctypes (البديل المدمج)'} | رؤية الشاشة: {screen_mode}")
     log(f"المجيب الصوتي: {tts_mode}")
+    log("✔ الماوس العائم والعجلة والكيبورد من الهاتف: UDP 5052 يعمل", "ok")
 
 
 # ============================================================

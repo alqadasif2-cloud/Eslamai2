@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,12 +17,14 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.speech.RecognitionListener;
+import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -31,6 +35,7 @@ public class VoiceListenService extends Service {
     public static final String ACTION_START = "com.myassistant.remote.START_MIC";
     public static final String ACTION_STOP = "com.myassistant.remote.STOP_MIC";
     public static final String ACTION_SPEAK = "com.myassistant.remote.SPEAK";
+    public static final String ACTION_RELOAD_DIALECT = "com.myassistant.remote.RELOAD_DIALECT";
     public static final String ACTION_UI_EVENT = "com.myassistant.remote.UI_EVENT";
 
     public static final String EXTRA_RUNNING = "running";
@@ -248,6 +253,14 @@ public class VoiceListenService extends Service {
             return running ? START_STICKY : START_NOT_STICKY;
         }
 
+        if (ACTION_RELOAD_DIALECT.equals(action)) {
+            if (running) {
+                releaseRecognizer();
+                scheduleRestart(150);
+            }
+            return running ? START_STICKY : START_NOT_STICKY;
+        }
+
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             emitStatus("خدمة التعرف على الصوت غير متاحة. ثبّت/حدّث تطبيق Google.");
             stopEverything("خدمة التعرف على الصوت غير متاحة");
@@ -366,9 +379,96 @@ public class VoiceListenService extends Service {
         }
     }
 
+    private static final Pattern SPLIT_AL_PREFIX = Pattern.compile("(?<=^|\\s)ال\\s+(?=[\\u0621-\\u064A]{2,})");
+    private static final Pattern ARABIC_CHARS = Pattern.compile("[\\u0600-\\u06FF]");
+
+    private static final ArrayList<String> ARABIC_BIAS_TERMS = new ArrayList<>(Arrays.asList(
+            "افتح", "المتصفح", "المفكرة", "الحاسبة", "الملفات", "الإعدادات", "يوتيوب",
+            "انسخ", "أول سطر", "كل النص", "انقل", "احذف", "ألغِ", "الغي", "آخر أمر",
+            "تراجع", "كنسل", "رجعه", "انظر للشاشة", "شوف الشاشة", "محادثة جديدة",
+            "شغّل الصوت", "أطفئ الصوت", "أشتي", "ذلحين", "دحين", "كمل", "أصلحه",
+            "ماذا ظهر", "ابحث عن", "الكمبيوتر", "الهاتف", "الحافظة"
+    ));
+
+    private ComponentName findGoogleRecognitionService() {
+        String[] preferredPackages = new String[]{
+                "com.google.android.tts",
+                "com.google.android.googlequicksearchbox",
+                "com.google.android.as"
+        };
+        try {
+            List<ResolveInfo> services = getPackageManager().queryIntentServices(
+                    new Intent(RecognitionService.SERVICE_INTERFACE), 0
+            );
+            if (services != null) {
+                for (String pkg : preferredPackages) {
+                    for (ResolveInfo info : services) {
+                        if (info.serviceInfo != null && pkg.equals(info.serviceInfo.packageName)) {
+                            return new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String cleanArabicTranscript(String raw) {
+        if (raw == null) return "";
+        String t = raw.replaceAll("\\s+", " ").trim();
+        t = SPLIT_AL_PREFIX.matcher(t).replaceAll("ال");
+        t = t.replaceAll("\\s+([،؟.!,:])", "$1");
+        return t.trim();
+    }
+
+    private int countArabicChars(String s) {
+        int count = 0;
+        java.util.regex.Matcher m = ARABIC_CHARS.matcher(s);
+        while (m.find()) count++;
+        return count;
+    }
+
+    private String pickBestArabicResult(Bundle results) {
+        ArrayList<String> matches =
+                results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        if (matches == null || matches.isEmpty()) return "";
+        float[] scores = results.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES);
+
+        String bestText = matches.get(0);
+        double bestWeight = -1.0;
+        for (int i = 0; i < matches.size(); i++) {
+            String candidate = matches.get(i);
+            if (candidate == null || candidate.trim().isEmpty()) continue;
+            String trimmed = candidate.trim();
+            double conf = (scores != null && i < scores.length && scores[i] >= 0f)
+                    ? scores[i]
+                    : (0.75 - i * 0.08);
+            int arCount = countArabicChars(trimmed);
+            // فضّل النتائج العربية الواضحة ذات الثقة الأعلى تماماً مثل إملاء كيبورد جوجل
+            double arBonus = arCount > 0 ? 0.35 + Math.min(0.25, arCount * 0.02) : -0.3;
+            double weight = conf + arBonus;
+            if (weight > bestWeight) {
+                bestWeight = weight;
+                bestText = trimmed;
+            }
+        }
+        return cleanArabicTranscript(bestText);
+    }
+
     private void ensureRecognizer() {
         if (recognizer != null) return;
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+        ComponentName googleService = findGoogleRecognitionService();
+        if (googleService != null) {
+            try {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this, googleService);
+            } catch (Exception ignored) {
+                recognizer = null;
+            }
+        }
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+        }
         recognizer.setRecognitionListener(new RecognitionListener() {
             @Override
             public void onReadyForSpeech(Bundle params) {
@@ -418,18 +518,14 @@ public class VoiceListenService extends Service {
             @Override
             public void onResults(Bundle results) {
                 if (!running) return;
-                ArrayList<String> matches =
-                        results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                if (matches != null && !matches.isEmpty()) {
-                    String spoken = matches.get(0).trim();
-                    if (!spoken.isEmpty()) {
-                        if (pendingUtterance.length() > 0) pendingUtterance.append(" ");
-                        pendingUtterance.append(spoken);
-                        String combined = pendingUtterance.toString().trim();
-                        lastSpoken = combined;
-                        emitPartial(combined);
-                        scheduleCommitUtterance(combined);
-                    }
+                String spoken = pickBestArabicResult(results);
+                if (!spoken.isEmpty()) {
+                    if (pendingUtterance.length() > 0) pendingUtterance.append(" ");
+                    pendingUtterance.append(spoken);
+                    String combined = cleanArabicTranscript(pendingUtterance.toString());
+                    lastSpoken = combined;
+                    emitPartial(combined);
+                    scheduleCommitUtterance(combined);
                 }
                 if (!ttsSpeaking) scheduleRestart(180);
             }
@@ -440,11 +536,11 @@ public class VoiceListenService extends Service {
                 ArrayList<String> partial =
                         partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                 if (partial != null && !partial.isEmpty()) {
-                    String live = partial.get(0).trim();
+                    String live = cleanArabicTranscript(partial.get(0));
                     if (!live.isEmpty()) {
                         mainHandler.removeCallbacks(commitUtteranceRunnable);
                         String preview = pendingUtterance.length() > 0
-                                ? pendingUtterance.toString().trim() + " " + live
+                                ? cleanArabicTranscript(pendingUtterance.toString() + " " + live)
                                 : live;
                         emitPartial(preview);
                     }
@@ -487,13 +583,18 @@ public class VoiceListenService extends Service {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            // Yemeni Arabic recognition (also handles Gulf/Egyptian/Levantine/MSA smoothly)
             String dialect = prefs.getString("stt_dialect", "ar-YE");
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, dialect);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, dialect);
+            intent.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false);
+            // استخدام نموذج جوجل السحابي الكامل لنفس دقة حروف كيبورد جوجل (وليس الحزمة المصغرة أوفلاين)
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ARABIC_BIAS_TERMS);
+            }
             // مدة انتظار طبيعية تشبه الذكاء الاصطناعي الصوتي حتى ينهي المستخدم كلامه بالكامل
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L);

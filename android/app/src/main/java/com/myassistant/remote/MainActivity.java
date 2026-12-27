@@ -6,10 +6,15 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.speech.RecognizerIntent;
+import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
@@ -22,19 +27,25 @@ public class MainActivity extends Activity {
     private static final int REQ_BT_PERMISSION = 1;
     private static final int REQ_AUDIO_PERMISSION = 2;
     private static final int REQ_PICK_FILE = 3;
+    private static final int REQ_GOOGLE_DICTATE = 4;
+    private static final int REQ_OVERLAY_PERMISSION = 5;
     private static final long POLL_INTERVAL_MS = 3000L;
 
+    private static final String[] STT_DIALECT_CODES = {"ar-YE", "ar-SA", "ar-EG", "ar-JO", "ar-001"};
+    private static final String[] STT_DIALECT_LABELS = {"يمني", "خليجي/سعودي", "مصري", "شامي", "عربي عام"};
+
     EditText ip, pin, command, clipInput;
-    CheckBox useBluetooth;
-    TextView statusView, liveSpeechView, output, sharedStatusView;
-    Button device, micToggle, undoBtn, tabVoiceBtn, tabSharedBtn, ttsToggleBtn, ttsGenderBtn;
-    ScrollView scroll;
-    LinearLayout voicePanel, sharedPanel, sharedListLayout;
+    CheckBox useBluetooth, keepOverlayOutside;
+    TextView statusView, liveSpeechView, output, sharedStatusView, connHeaderView;
+    Button device, micToggle, undoBtn, tabVoiceBtn, tabSharedBtn, ttsToggleBtn, ttsGenderBtn, sttDialectBtn, overlayToggleBtn;
+    ScrollView mainScroll;
+    LinearLayout voicePanel, sharedPanel, sharedListLayout, connBody;
     SharedPreferences prefs;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private boolean onSharedTab = false;
     private boolean isForeground = false;
+    private boolean connExpanded = true;
     private final List<JSONObject> sharedItems = new ArrayList<>();
     private int lastSharedCount = -1;
 
@@ -52,6 +63,11 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver serviceReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            if (FloatingControlService.ACTION_OVERLAY_STATE.equals(action)) {
+                updateOverlayButton(intent.getBooleanExtra(FloatingControlService.EXTRA_VISIBLE, false));
+                return;
+            }
             if (intent.hasExtra(VoiceListenService.EXTRA_RUNNING)) {
                 updateMicButton(intent.getBooleanExtra(VoiceListenService.EXTRA_RUNNING, false));
             }
@@ -65,7 +81,6 @@ public class MainActivity extends Activity {
             }
             String finalText = intent.getStringExtra(VoiceListenService.EXTRA_FINAL);
             if (finalText != null) {
-                command.setText(finalText);
                 liveSpeechView.setText("🎤 آخر ما قلته: " + finalText);
             }
             String logLine = intent.getStringExtra(VoiceListenService.EXTRA_LOG_LINE);
@@ -75,108 +90,276 @@ public class MainActivity extends Activity {
         }
     };
 
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()
+        ));
+    }
+
+    private GradientDrawable rounded(String bgHex, String strokeHex, int radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.parseColor(bgHex));
+        gd.setCornerRadius(dp(radiusDp));
+        if (strokeHex != null) {
+            gd.setStroke(dp(1), Color.parseColor(strokeHex));
+        }
+        return gd;
+    }
+
+    private LinearLayout makeCard(LinearLayout parent) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded("#131e33", "#22304a", 16));
+        card.setPadding(dp(12), dp(10), dp(12), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = dp(10);
+        parent.addView(card, lp);
+        return card;
+    }
+
+    private TextView makeSectionLabel(LinearLayout parent, String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12);
+        tv.setTextColor(Color.parseColor("#94a3b8"));
+        tv.setPadding(dp(2), 0, dp(2), dp(6));
+        parent.addView(tv);
+        return tv;
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("s", MODE_PRIVATE);
+        connExpanded = prefs.getString("pin", "").trim().isEmpty();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(30, 44, 30, 26);
-        root.setBackgroundColor(Color.parseColor("#0f172a"));
+        root.setPadding(dp(14), dp(22), dp(14), dp(10));
+        root.setBackgroundColor(Color.parseColor("#0b1220"));
         root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
-        // Header
+        // ===== MODERN TOP HEADER =====
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(4), dp(2), dp(4), dp(8));
+
         TextView title = new TextView(this);
         title.setText("✦ مساعدي");
         title.setTextSize(20);
         title.setTextColor(Color.WHITE);
-        root.addView(title);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
 
         statusView = new TextView(this);
         statusView.setText("● جاهز");
-        statusView.setTextColor(Color.parseColor("#22c55e"));
-        statusView.setTextSize(12);
-        statusView.setPadding(0, 4, 0, 12);
-        root.addView(statusView);
+        statusView.setTextColor(Color.parseColor("#34d399"));
+        statusView.setTextSize(11);
+        statusView.setBackground(rounded("#132a27", "#10b981", 20));
+        statusView.setPadding(dp(10), dp(4), dp(10), dp(4));
+        header.addView(statusView);
+        root.addView(header);
 
-        // Tabs: Voice/Commands vs Clipboard/Files
+        // ===== SEGMENTED TABS =====
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabVoiceBtn = makeTabButton("🎤 الأوامر والمايك", true, v -> switchTab(false));
+        tabs.setBackground(rounded("#131e33", "#22304a", 14));
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        tabVoiceBtn = makeTabButton("🎤 التحكم والمايك", true, v -> switchTab(false));
         tabSharedBtn = makeTabButton("📋 الحافظة والملفات", false, v -> switchTab(true));
         tabs.addView(tabVoiceBtn);
         tabs.addView(tabSharedBtn);
-        root.addView(tabs);
+        LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        tabsLp.bottomMargin = dp(10);
+        root.addView(tabs, tabsLp);
 
-        // ===== TAB 1: VOICE & COMMANDS =====
+        // ===== TAB 1: VOICE, FLOATING MOUSE & AUTO-EXPANDING COMPOSER =====
         voicePanel = new LinearLayout(this);
         voicePanel.setOrientation(LinearLayout.VERTICAL);
-        voicePanel.setPadding(0, 12, 0, 0);
 
-        // Yemeni Voice Responder Controls (ON/OFF + Male/Female)
+        mainScroll = new ScrollView(this);
+        mainScroll.setFillViewport(false);
+        mainScroll.setVerticalScrollBarEnabled(false);
+
+        LinearLayout scrollContent = new LinearLayout(this);
+        scrollContent.setOrientation(LinearLayout.VERTICAL);
+        scrollContent.setPadding(0, 0, 0, dp(8));
+
+        // Card 1: Voice Responder & Google Dictation
+        LinearLayout voiceCard = makeCard(scrollContent);
+        makeSectionLabel(voiceCard, "الصوت واللهجة");
+
         LinearLayout ttsRow = new LinearLayout(this);
         ttsRow.setOrientation(LinearLayout.HORIZONTAL);
         ttsToggleBtn = makeRowButton("🔊 الصوت: مفعّل", "#059669", v -> toggleTts());
         ttsGenderBtn = makeRowButton("👨 ذكر (صالح)", "#2563eb", v -> toggleTtsGender());
         ttsRow.addView(ttsToggleBtn);
         ttsRow.addView(ttsGenderBtn);
-        voicePanel.addView(ttsRow);
-        refreshTtsButtons();
+        voiceCard.addView(ttsRow);
 
-        liveSpeechView = new TextView(this);
-        liveSpeechView.setText("🎤 آخر ما قلته: لا يوجد أمر صوتي بعد");
-        liveSpeechView.setTextColor(Color.parseColor("#93c5fd"));
-        liveSpeechView.setBackgroundColor(Color.parseColor("#1e293b"));
-        liveSpeechView.setPadding(22, 16, 22, 16);
-        liveSpeechView.setTextSize(13);
-        LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(
+        LinearLayout sttRow = new LinearLayout(this);
+        sttRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button googleDictateBtn = makeRowButton("🎙 إملاء جوجل (دقة عالية)", "#0f766e", v -> openGoogleDictation());
+        sttDialectBtn = makeRowButton("🗣 لهجة: يمني", "#334155", v -> cycleSttDialect());
+        sttRow.addView(googleDictateBtn);
+        sttRow.addView(sttDialectBtn);
+        voiceCard.addView(sttRow);
+
+        // Card 2: Sleek Floating Mouse + Wheel + Click + Collapsible Keyboard
+        LinearLayout overlayCard = makeCard(scrollContent);
+        makeSectionLabel(overlayCard, "الماوس والكيبورد العائم على الشاشة");
+        overlayToggleBtn = button(overlayCard, "🖱 إظهار الماوس العائم (مع العجلة والكيبورد)", "#4f46e5", v -> toggleOverlay());
+        keepOverlayOutside = new CheckBox(this);
+        keepOverlayOutside.setText("يبقى ظاهراً على الشاشة عند إغلاق التطبيق");
+        keepOverlayOutside.setTextSize(12);
+        keepOverlayOutside.setTextColor(Color.parseColor("#cbd5e1"));
+        keepOverlayOutside.setChecked(prefs.getBoolean("overlay_keep_outside", true));
+        keepOverlayOutside.setOnCheckedChangeListener((btn, checked) -> {
+            prefs.edit().putBoolean("overlay_keep_outside", checked).apply();
+            notifyOverlayAppVisibility(isForeground);
+        });
+        LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        liveLp.topMargin = 10;
-        voicePanel.addView(liveSpeechView, liveLp);
+        chkLp.topMargin = dp(4);
+        overlayCard.addView(keepOverlayOutside, chkLp);
 
-        ip = field(voicePanel, "IP الكمبيوتر (للواي فاي)", prefs.getString("ip", ""));
-        pin = field(voicePanel, "الرمز السري", prefs.getString("pin", ""));
+        // Card 3: Collapsible Connection Settings
+        LinearLayout connCard = makeCard(scrollContent);
+        connHeaderView = new TextView(this);
+        connHeaderView.setTextColor(Color.parseColor("#e2e8f0"));
+        connHeaderView.setTextSize(13);
+        connHeaderView.setPadding(dp(2), dp(2), dp(2), dp(4));
+        connHeaderView.setOnClickListener(v -> {
+            connExpanded = !connExpanded;
+            updateConnSection();
+        });
+        connCard.addView(connHeaderView);
+
+        connBody = new LinearLayout(this);
+        connBody.setOrientation(LinearLayout.VERTICAL);
+        ip = field(connBody, "IP الكمبيوتر (للواي فاي)", prefs.getString("ip", ""));
+        pin = field(connBody, "الرمز السري", prefs.getString("pin", ""));
 
         useBluetooth = new CheckBox(this);
         useBluetooth.setText("استخدام البلوتوث");
         useBluetooth.setTextColor(Color.parseColor("#e2e8f0"));
         useBluetooth.setChecked(prefs.getBoolean("bt", false));
-        voicePanel.addView(useBluetooth);
+        connBody.addView(useBluetooth);
 
         String savedDeviceName = prefs.getString("mac_name", "");
         device = button(
-                voicePanel,
+                connBody,
                 savedDeviceName.isEmpty() ? "اختيار الكمبيوتر (بلوتوث)" : savedDeviceName,
                 "#1e293b",
                 v -> chooseDevice()
         );
+        button(connBody, "الاتصال بالكمبيوتر", "#2563eb", v -> connect());
+        connCard.addView(connBody);
+        updateConnSection();
 
-        command = field(voicePanel, "اكتب أمرك (أو تحدث مباشرة بالمايك)", "");
+        // Live Spoken Banner
+        liveSpeechView = new TextView(this);
+        liveSpeechView.setText("🎤 آخر ما قلته: لا يوجد أمر صوتي بعد");
+        liveSpeechView.setTextColor(Color.parseColor("#93c5fd"));
+        liveSpeechView.setBackground(rounded("#172554", "#3b82f6", 12));
+        liveSpeechView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        liveSpeechView.setTextSize(12);
+        LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        liveLp.bottomMargin = dp(10);
+        scrollContent.addView(liveSpeechView, liveLp);
 
-        micToggle = button(voicePanel, "🎤 تشغيل المايك دائماً (يعمل في الخلفية)", "#3b82f6", v -> toggleMic());
-        undoBtn = button(voicePanel, "↩ إلغاء آخر أمر", "#b45309", v -> send("الغي اخر امر"));
-        button(voicePanel, "الاتصال بالكمبيوتر", "#1e293b", v -> connect());
-        button(voicePanel, "إرسال", "#1e293b", v -> {
+        // Log Card
+        LinearLayout logCard = makeCard(scrollContent);
+        makeSectionLabel(logCard, "سجل المحادثة والأوامر");
+        output = new TextView(this);
+        output.setTextSize(13);
+        output.setTextColor(Color.parseColor("#e2e8f0"));
+        output.setMinHeight(dp(90));
+        output.setLineSpacing(dp(2), 1.08f);
+        logCard.addView(output);
+
+        mainScroll.addView(scrollContent);
+        voicePanel.addView(mainScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+
+        // ===== PINNED BOTTOM COMPOSER (AUTO-EXPANDS UPWARD — NEVER COVERS BUTTONS) =====
+        LinearLayout composerDock = new LinearLayout(this);
+        composerDock.setOrientation(LinearLayout.VERTICAL);
+        composerDock.setBackground(rounded("#131e33", "#2b3b59", 18));
+        composerDock.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams dockLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        dockLp.topMargin = dp(8);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.BOTTOM);
+
+        command = new EditText(this);
+        command.setHint("اكتب أمرك أو رسالتك… (يتوسع تلقائياً)");
+        command.setHintTextColor(Color.parseColor("#64748b"));
+        command.setTextColor(Color.WHITE);
+        command.setTextSize(14);
+        command.setBackground(rounded("#0b1220", "#334155", 14));
+        command.setPadding(dp(12), dp(10), dp(12), dp(10));
+        command.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        command.setSingleLine(false);
+        command.setHorizontallyScrolling(false);
+        command.setMinLines(1);
+        command.setMaxLines(5);
+        command.setVerticalScrollBarEnabled(true);
+        command.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams cmdLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cmdLp.leftMargin = dp(8);
+        inputRow.addView(command, cmdLp);
+
+        Button sendBtn = new Button(this);
+        sendBtn.setText("إرسال");
+        sendBtn.setAllCaps(false);
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setTextSize(13);
+        sendBtn.setBackground(rounded("#3b82f6", null, 14));
+        sendBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        sendBtn.setOnClickListener(v -> {
             String txt = command.getText().toString();
             send(txt);
             command.setText("");
         });
+        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+        composerDock.addView(inputRow);
 
-        output = new TextView(this);
-        output.setTextSize(13);
-        output.setTextColor(Color.parseColor("#e2e8f0"));
-        output.setPadding(16, 16, 16, 16);
-
-        scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.parseColor("#1e293b"));
-        scroll.addView(output);
-        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        // Quick Action Row directly underneath the expanding input (never occluded!)
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        scrollParams.topMargin = 14;
-        voicePanel.addView(scroll, scrollParams);
+        qrLp.topMargin = dp(8);
+        quickRow.setLayoutParams(qrLp);
+
+        micToggle = makeRowButton("🎤 تشغيل المايك", "#3b82f6", v -> toggleMic());
+        micToggle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f));
+        undoBtn = makeRowButton("↩ إلغاء آخر أمر", "#b45309", v -> send("الغي اخر امر"));
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        uLp.rightMargin = dp(6);
+        undoBtn.setLayoutParams(uLp);
+        quickRow.addView(micToggle);
+        quickRow.addView(undoBtn);
+        composerDock.addView(quickRow);
+
+        voicePanel.addView(composerDock, dockLp);
 
         root.addView(voicePanel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
@@ -185,41 +368,36 @@ public class MainActivity extends Activity {
         // ===== TAB 2: TWO-WAY CLIPBOARD & FILES =====
         sharedPanel = new LinearLayout(this);
         sharedPanel.setOrientation(LinearLayout.VERTICAL);
-        sharedPanel.setPadding(0, 12, 0, 0);
         sharedPanel.setVisibility(View.GONE);
 
+        LinearLayout sharedTopCard = makeCard(sharedPanel);
         sharedStatusView = new TextView(this);
         sharedStatusView.setText("شارك النصوص والصور والفيديوهات والملفات بين الهاتف والكمبيوتر");
         sharedStatusView.setTextColor(Color.parseColor("#94a3b8"));
         sharedStatusView.setTextSize(12);
-        sharedStatusView.setPadding(0, 0, 0, 8);
-        sharedPanel.addView(sharedStatusView);
+        sharedStatusView.setPadding(0, 0, 0, dp(6));
+        sharedTopCard.addView(sharedStatusView);
 
-        clipInput = field(sharedPanel, "الصق نصاً هنا لإرساله إلى حافظة الكمبيوتر…", "");
+        clipInput = field(sharedTopCard, "الصق نصاً هنا لإرساله إلى حافظة الكمبيوتر…", "");
         clipInput.setMinLines(2);
         clipInput.setMaxLines(4);
 
         LinearLayout clipBtns = new LinearLayout(this);
         clipBtns.setOrientation(LinearLayout.HORIZONTAL);
-        Button sendClipBtn = makeRowButton("📤 إرسال النص", "#3b82f6", v -> sendTypedClipboard());
-        Button pasteSendBtn = makeRowButton("📋 لصق من الهاتف وإرسال", "#0284c7", v -> pasteAndSendClipboard());
-        clipBtns.addView(sendClipBtn);
-        clipBtns.addView(pasteSendBtn);
-        sharedPanel.addView(clipBtns);
+        clipBtns.addView(makeRowButton("📤 إرسال النص", "#3b82f6", v -> sendTypedClipboard()));
+        clipBtns.addView(makeRowButton("📋 لصق وإرسال", "#0284c7", v -> pasteAndSendClipboard()));
+        sharedTopCard.addView(clipBtns);
 
         LinearLayout fileBtns = new LinearLayout(this);
         fileBtns.setOrientation(LinearLayout.HORIZONTAL);
-        Button attachBtn = makeRowButton("📎 إرفاق ملف / صورة / فيديو", "#b45309", v -> openFilePicker());
-        Button refreshBtn = makeRowButton("↻ تحديث", "#334155", v -> refreshSharedFromPc(true));
-        fileBtns.addView(attachBtn);
-        fileBtns.addView(refreshBtn);
-        sharedPanel.addView(fileBtns);
+        fileBtns.addView(makeRowButton("📎 إرفاق ملف/صورة/فيديو", "#b45309", v -> openFilePicker()));
+        fileBtns.addView(makeRowButton("↻ تحديث", "#334155", v -> refreshSharedFromPc(true)));
+        sharedTopCard.addView(fileBtns);
 
         ScrollView sharedScroll = new ScrollView(this);
         LinearLayout.LayoutParams sharedScrollParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         );
-        sharedScrollParams.topMargin = 14;
         sharedListLayout = new LinearLayout(this);
         sharedListLayout.setOrientation(LinearLayout.VERTICAL);
         sharedScroll.addView(sharedListLayout);
@@ -230,7 +408,9 @@ public class MainActivity extends Activity {
         ));
 
         setContentView(root);
+        refreshTtsButtons();
         updateMicButton(VoiceListenService.isRunning());
+        updateOverlayButton(FloatingControlService.isUserEnabled());
         refreshLog();
 
         String last = VoiceListenService.getLastSpoken();
@@ -240,16 +420,137 @@ public class MainActivity extends Activity {
         renderSharedItems();
     }
 
+    private void updateConnSection() {
+        if (connBody != null) {
+            connBody.setVisibility(connExpanded ? View.VISIBLE : View.GONE);
+        }
+        if (connHeaderView != null) {
+            String savedIp = prefs.getString("ip", "").trim();
+            String summary = savedIp.isEmpty() ? "غير متصل بعد" : savedIp;
+            connHeaderView.setText((connExpanded ? "▾ " : "▸ ") + "⚙ إعدادات الاتصال (" + summary + ")");
+        }
+    }
+
+    private void updateOverlayButton(boolean enabled) {
+        if (overlayToggleBtn == null) return;
+        if (enabled) {
+            overlayToggleBtn.setText("✖ إخفاء الماوس العائم");
+            overlayToggleBtn.setBackground(rounded("#dc2626", null, 12));
+        } else {
+            overlayToggleBtn.setText("🖱 إظهار الماوس العائم (مع العجلة والكيبورد)");
+            overlayToggleBtn.setBackground(rounded("#4f46e5", null, 12));
+        }
+    }
+
+    private void toggleOverlay() {
+        saveConnectionPrefs();
+        if (FloatingControlService.isUserEnabled()) {
+            Intent hide = new Intent(this, FloatingControlService.class);
+            hide.setAction(FloatingControlService.ACTION_HIDE);
+            startService(hide);
+            updateOverlayButton(false);
+            return;
+        }
+        if (pin.getText().toString().trim().isEmpty()) {
+            statusView.setText("أدخل الرمز السري أولاً للتحكم بالماوس");
+            connExpanded = true;
+            updateConnSection();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())
+            );
+            try {
+                startActivityForResult(intent, REQ_OVERLAY_PERMISSION);
+                statusView.setText("فعّل إذن «الظهور فوق التطبيقات» ثم عد للتطبيق");
+            } catch (Exception e) {
+                statusView.setText("تعذر فتح إعدادات الظهور فوق التطبيقات");
+            }
+            return;
+        }
+        startOverlayService();
+    }
+
+    private void startOverlayService() {
+        Intent show = new Intent(this, FloatingControlService.class);
+        show.setAction(FloatingControlService.ACTION_SHOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(show);
+        } else {
+            startService(show);
+        }
+        updateOverlayButton(true);
+    }
+
+    private void notifyOverlayAppVisibility(boolean appFg) {
+        if (!FloatingControlService.isUserEnabled()) return;
+        try {
+            Intent vis = new Intent(this, FloatingControlService.class);
+            vis.setAction(FloatingControlService.ACTION_APP_VISIBILITY);
+            vis.putExtra(FloatingControlService.EXTRA_APP_FOREGROUND, appFg);
+            startService(vis);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void refreshTtsButtons() {
         boolean on = prefs.getBoolean("tts_enabled", true);
         boolean fem = "female".equals(prefs.getString("tts_gender", "male"));
         if (ttsToggleBtn != null) {
             ttsToggleBtn.setText(on ? "🔊 الصوت: مفعّل" : "🔇 الصوت: متوقف");
-            ttsToggleBtn.setBackgroundColor(Color.parseColor(on ? "#059669" : "#475569"));
+            ttsToggleBtn.setBackground(rounded(on ? "#059669" : "#475569", null, 12));
         }
         if (ttsGenderBtn != null) {
             ttsGenderBtn.setText(fem ? "👩 أنثى (مريم)" : "👨 ذكر (صالح)");
-            ttsGenderBtn.setBackgroundColor(Color.parseColor(fem ? "#9333ea" : "#2563eb"));
+            ttsGenderBtn.setBackground(rounded(fem ? "#9333ea" : "#2563eb", null, 12));
+        }
+        if (sttDialectBtn != null) {
+            String code = prefs.getString("stt_dialect", "ar-YE");
+            String label = STT_DIALECT_LABELS[0];
+            for (int i = 0; i < STT_DIALECT_CODES.length; i++) {
+                if (STT_DIALECT_CODES[i].equals(code)) {
+                    label = STT_DIALECT_LABELS[i];
+                    break;
+                }
+            }
+            sttDialectBtn.setText("🗣 لهجة: " + label);
+        }
+    }
+
+    private void cycleSttDialect() {
+        String current = prefs.getString("stt_dialect", "ar-YE");
+        int idx = 0;
+        for (int i = 0; i < STT_DIALECT_CODES.length; i++) {
+            if (STT_DIALECT_CODES[i].equals(current)) {
+                idx = (i + 1) % STT_DIALECT_CODES.length;
+                break;
+            }
+        }
+        String nextCode = STT_DIALECT_CODES[idx];
+        prefs.edit().putString("stt_dialect", nextCode).apply();
+        refreshTtsButtons();
+        statusView.setText("لهجة الكتابة: " + STT_DIALECT_LABELS[idx]);
+        if (VoiceListenService.isRunning()) {
+            Intent reload = new Intent(this, VoiceListenService.class);
+            reload.setAction(VoiceListenService.ACTION_RELOAD_DIALECT);
+            startService(reload);
+        }
+    }
+
+    private void openGoogleDictation() {
+        String dialect = prefs.getString("stt_dialect", "ar-YE");
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, dialect);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, dialect);
+        intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "تكلم بالعربية الآن (إملاء جوجل)");
+        try {
+            startActivityForResult(intent, REQ_GOOGLE_DICTATE);
+        } catch (ActivityNotFoundException e) {
+            statusView.setText("تطبيق جوجل غير متاح للإملاء الصوتي");
         }
     }
 
@@ -283,11 +584,14 @@ public class MainActivity extends Activity {
     private Button makeTabButton(String label, boolean active, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(label);
+        b.setAllCaps(false);
         b.setTextSize(12);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.parseColor(active ? "#3b82f6" : "#1e293b"));
+        b.setBackground(rounded(active ? "#3b82f6" : "#131e33", null, 10));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(8), dp(10), dp(8), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 0, 4, 0);
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
         return b;
@@ -296,11 +600,15 @@ public class MainActivity extends Activity {
     private Button makeRowButton(String label, String hexBg, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(label);
+        b.setAllCaps(false);
         b.setTextSize(12);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.parseColor(hexBg));
+        b.setBackground(rounded(hexBg, null, 12));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(10), dp(10), dp(10), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 8, 4, 0);
+        lp.setMargins(dp(3), dp(5), dp(3), 0);
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
         return b;
@@ -310,8 +618,8 @@ public class MainActivity extends Activity {
         onSharedTab = showShared;
         voicePanel.setVisibility(showShared ? View.GONE : View.VISIBLE);
         sharedPanel.setVisibility(showShared ? View.VISIBLE : View.GONE);
-        tabVoiceBtn.setBackgroundColor(Color.parseColor(showShared ? "#1e293b" : "#3b82f6"));
-        tabSharedBtn.setBackgroundColor(Color.parseColor(showShared ? "#3b82f6" : "#1e293b"));
+        tabVoiceBtn.setBackground(rounded(showShared ? "#131e33" : "#3b82f6", null, 10));
+        tabSharedBtn.setBackground(rounded(showShared ? "#3b82f6" : "#131e33", null, 10));
         if (showShared) {
             refreshSharedFromPc(true);
         }
@@ -321,13 +629,17 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         isForeground = true;
-        IntentFilter filter = new IntentFilter(VoiceListenService.ACTION_UI_EVENT);
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(VoiceListenService.ACTION_UI_EVENT);
+        filter.addAction(FloatingControlService.ACTION_OVERLAY_STATE);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(serviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(serviceReceiver, filter);
         }
         updateMicButton(VoiceListenService.isRunning());
+        updateOverlayButton(FloatingControlService.isUserEnabled());
+        notifyOverlayAppVisibility(true);
         refreshLog();
         uiHandler.removeCallbacks(sharedPollTask);
         uiHandler.post(sharedPollTask);
@@ -342,7 +654,7 @@ public class MainActivity extends Activity {
             unregisterReceiver(serviceReceiver);
         } catch (IllegalArgumentException ignored) {
         }
-        // NOTE: Do NOT stop VoiceListenService here so the mic keeps running in background.
+        notifyOverlayAppVisibility(false);
     }
 
     // ============================================================
@@ -381,7 +693,7 @@ public class MainActivity extends Activity {
         String code = pin.getText().toString().trim();
         boolean bt = useBluetooth.isChecked();
         if (code.isEmpty()) {
-            sharedStatusView.setText("أدخل الرمز السري في تبويب الأوامر أولاً");
+            sharedStatusView.setText("أدخل الرمز السري في تبويب التحكم أولاً");
             return;
         }
         if (bt && !bluetoothAllowed()) return;
@@ -412,7 +724,7 @@ public class MainActivity extends Activity {
     private void openFilePicker() {
         saveConnectionPrefs();
         if (pin.getText().toString().trim().isEmpty()) {
-            sharedStatusView.setText("أدخل الرمز السري في تبويب الأوامر أولاً");
+            sharedStatusView.setText("أدخل الرمز السري في تبويب التحكم أولاً");
             return;
         }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -430,6 +742,23 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             uploadSelectedUri(data.getData());
+        } else if (requestCode == REQ_GOOGLE_DICTATE && resultCode == RESULT_OK && data != null) {
+            ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (results != null && !results.isEmpty()) {
+                String text = results.get(0).trim();
+                if (!text.isEmpty()) {
+                    command.setText(text);
+                    liveSpeechView.setText("🎤 آخر ما قلته: " + text);
+                    send(text);
+                    command.setText("");
+                }
+            }
+        } else if (requestCode == REQ_OVERLAY_PERMISSION) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                startOverlayService();
+            } else {
+                statusView.setText("تم رفض إذن الظهور فوق التطبيقات");
+            }
         }
     }
 
@@ -595,7 +924,7 @@ public class MainActivity extends Activity {
                 sharedItems.addAll(parsed);
                 if (parsed.size() != lastSharedCount || verbose) {
                     lastSharedCount = parsed.size();
-                    tabSharedBtn.setText("📋 الحافظة والملفات (" + parsed.size() + ")");
+                    tabSharedBtn.setText("📋 الحافظة (" + parsed.size() + ")");
                     renderSharedItems();
                     if (verbose) sharedStatusView.setText("✔ تم التحديث (" + parsed.size() + " عنصر)");
                 }
@@ -629,23 +958,14 @@ public class MainActivity extends Activity {
             empty.setText("لا توجد عناصر بعد.\nالصق نصاً أو أرفق ملفاً من هنا أو من سكربت الكمبيوتر.");
             empty.setTextColor(Color.parseColor("#64748b"));
             empty.setGravity(Gravity.CENTER);
-            empty.setPadding(24, 60, 24, 60);
+            empty.setPadding(dp(16), dp(40), dp(16), dp(40));
             empty.setTextSize(13);
             sharedListLayout.addView(empty);
             return;
         }
 
         for (JSONObject item : sharedItems) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackgroundColor(Color.parseColor("#1e293b"));
-            card.setPadding(22, 18, 22, 18);
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            cardLp.bottomMargin = 12;
-            card.setLayoutParams(cardLp);
-
+            LinearLayout card = makeCard(sharedListLayout);
             String from = "phone".equals(item.optString("from")) ? "📱 من الهاتف" : "💻 من الكمبيوتر";
             TextView meta = new TextView(this);
             meta.setText(from + " · " + item.optString("time"));
@@ -659,7 +979,7 @@ public class MainActivity extends Activity {
                 body.setText(text);
                 body.setTextColor(Color.WHITE);
                 body.setTextSize(14);
-                body.setPadding(0, 10, 0, 10);
+                body.setPadding(0, dp(6), 0, dp(8));
                 card.addView(body);
 
                 Button copyBtn = button(card, "📋 نسخ للحافظة", "#3b82f6", v -> copyToPhoneClipboard(text));
@@ -674,19 +994,17 @@ public class MainActivity extends Activity {
                 body.setText(kindEmoji(mime) + " " + name + " (" + formatBytes(size) + ")");
                 body.setTextColor(Color.parseColor("#93c5fd"));
                 body.setTextSize(14);
-                body.setPadding(0, 10, 0, 10);
+                body.setPadding(0, dp(6), 0, dp(8));
                 card.addView(body);
 
                 Button dlBtn = button(card, "⬇ تنزيل وفتح الملف", "#0284c7", v -> downloadSharedFile(id, name));
                 dlBtn.setTextSize(12);
             }
-
-            sharedListLayout.addView(card);
         }
     }
 
     // ============================================================
-    // Voice / Commands Helpers
+    // UI Builders & Connection Helpers
     // ============================================================
 
     EditText field(LinearLayout root, String hint, String value) {
@@ -694,21 +1012,33 @@ public class MainActivity extends Activity {
         e.setHint(hint);
         e.setHintTextColor(Color.parseColor("#64748b"));
         e.setTextColor(Color.WHITE);
+        e.setTextSize(13);
+        e.setBackground(rounded("#0b1220", "#334155", 10));
+        e.setPadding(dp(12), dp(9), dp(12), dp(9));
         e.setText(value);
-        root.addView(e);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.topMargin = dp(6);
+        root.addView(e, lp);
         return e;
     }
 
     Button button(LinearLayout root, String label, String hexBg, View.OnClickListener action) {
         Button b = new Button(this);
         b.setText(label);
+        b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.parseColor(hexBg));
+        b.setTextSize(13);
+        b.setBackground(rounded(hexBg, null, 12));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.topMargin = 8;
+        lp.topMargin = dp(6);
         b.setLayoutParams(lp);
         b.setOnClickListener(action);
         root.addView(b);
@@ -716,12 +1046,13 @@ public class MainActivity extends Activity {
     }
 
     private void updateMicButton(boolean running) {
+        if (micToggle == null) return;
         if (running) {
-            micToggle.setText("⏹ إيقاف المايك (يعمل الآن في الخلفية)");
-            micToggle.setBackgroundColor(Color.parseColor("#ef4444"));
+            micToggle.setText("⏹ إيقاف المايك");
+            micToggle.setBackground(rounded("#ef4444", null, 12));
         } else {
-            micToggle.setText("🎤 تشغيل المايك دائماً (يعمل في الخلفية)");
-            micToggle.setBackgroundColor(Color.parseColor("#3b82f6"));
+            micToggle.setText("🎤 تشغيل المايك");
+            micToggle.setBackground(rounded("#3b82f6", null, 12));
         }
     }
 
@@ -742,7 +1073,9 @@ public class MainActivity extends Activity {
             return;
         }
         if (pin.getText().toString().trim().isEmpty()) {
-            statusView.setText("أدخل الرمز السري أولاً ثم شغّل المايك");
+            statusView.setText("أدخل الرمز السري أولاً");
+            connExpanded = true;
+            updateConnSection();
             return;
         }
         if (!micPermissionsAllowed()) return;
@@ -813,7 +1146,7 @@ public class MainActivity extends Activity {
     void chooseDevice() {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) {
-            statusView.setText("البلوتوث غير متاح على هذا الجهاز");
+            statusView.setText("البلوتوث غير متاح");
             return;
         }
         if (!adapter.isEnabled()) {
@@ -825,7 +1158,7 @@ public class MainActivity extends Activity {
         try {
             List<BluetoothDevice> list = new ArrayList<>(adapter.getBondedDevices());
             if (list.isEmpty()) {
-                statusView.setText("لا توجد أجهزة بلوتوث مقترنة بالهاتف");
+                statusView.setText("لا توجد أجهزة مقترنة");
                 return;
             }
             String[] names = new String[list.size()];
@@ -842,7 +1175,7 @@ public class MainActivity extends Activity {
                 device.setText(chosenName);
             }).show();
         } catch (SecurityException e) {
-            statusView.setText("يرجى منح إذن البلوتوث من إعدادات التطبيق");
+            statusView.setText("يرجى منح إذن البلوتوث");
         }
     }
 
@@ -853,18 +1186,18 @@ public class MainActivity extends Activity {
         boolean bt = useBluetooth.isChecked();
 
         if (code.isEmpty()) {
-            statusView.setText("أدخل الرمز السري الظاهر في برنامج الكمبيوتر");
+            statusView.setText("أدخل الرمز السري الظاهر في الكمبيوتر");
             return;
         }
         if (bt) {
             if (!bluetoothAllowed()) return;
             if (prefs.getString("mac", "").isEmpty()) {
-                statusView.setText("اختر الكمبيوتر من قائمة البلوتوث أولاً");
+                statusView.setText("اختر الكمبيوتر من البلوتوث أولاً");
                 return;
             }
         }
 
-        statusView.setText("جار الاتصال بالكمبيوتر…");
+        statusView.setText("● جار الاتصال…");
         new Thread(() -> {
             String host = saved;
             String reply;
@@ -874,7 +1207,7 @@ public class MainActivity extends Activity {
                     host = found;
                     reply = PcClient.exchange(prefs, host, code, "__ping__", false);
                 } else {
-                    reply = "✖ لم يُعثر على الكمبيوتر في الشبكة. تأكد من تشغيل المساعد وكتابة IP الصحيح";
+                    reply = "✖ لم يُعثر على الكمبيوتر في الشبكة";
                 }
             } else {
                 reply = PcClient.exchange(prefs, host, code, "__ping__", bt);
@@ -893,7 +1226,9 @@ public class MainActivity extends Activity {
                 if ("OK".equals(result)) {
                     ip.setText(address);
                     prefs.edit().putString("ip", address).apply();
-                    statusView.setText("✔ متصل بالكمبيوتر");
+                    statusView.setText("● متصل");
+                    connExpanded = false;
+                    updateConnSection();
                     appendLog("✔ متصل بالكمبيوتر (" + (bt ? "Bluetooth" : address) + ")");
                     refreshSharedFromPc(false);
                 } else {
@@ -914,7 +1249,7 @@ public class MainActivity extends Activity {
         if (bt) {
             if (!bluetoothAllowed()) return;
             if (prefs.getString("mac", "").isEmpty()) {
-                statusView.setText("اختر الكمبيوتر من قائمة البلوتوث أولاً");
+                statusView.setText("اختر الكمبيوتر من البلوتوث أولاً");
                 return;
             }
         }
@@ -937,6 +1272,8 @@ public class MainActivity extends Activity {
             sb.append(line).append("\n\n");
         }
         output.setText(sb.toString());
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        if (mainScroll != null) {
+            mainScroll.post(() -> mainScroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
 }
